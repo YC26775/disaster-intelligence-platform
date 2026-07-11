@@ -14,6 +14,14 @@ The system integrates historical disaster datasets from NOAA, FEMA, and the U.S.
 - Learn modern backend development
 - Showcase AWS cloud architecture
 
+## Data sources
+### NOAA - Storm Events Database
+https://www.ncei.noaa.gov/stormevents/choosedates.jsp?statefips=48%2CTEXAS
+### FEMA - Disaster Declarations Summaries - v2
+https://www.fema.gov/openfema-data-page/disaster-declarations-summaries-v2?utm_source=chatgpt.comhttps://www.fema.gov/openfema-data-page/disaster-declarations-summaries-v2?utm_source=chatgpt.com
+### Census Bureau - Census County Data
+https://www.census.gov/data.html?utm_source=chatgpt.com
+
 ## Technology Stack
 
 Backend:
