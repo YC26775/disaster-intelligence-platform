@@ -16,11 +16,11 @@ The system integrates historical disaster datasets from NOAA, FEMA, and the U.S.
 
 ## Data sources
 ### NOAA - Storm Events Database
-https://www.ncei.noaa.gov/stormevents/choosedates.jsp?statefips=48%2CTEXAS
+https://www.ncei.noaa.gov/pub/data/swdi/stormevents/csvfiles/
 ### FEMA - Disaster Declarations Summaries - v2
 https://www.fema.gov/openfema-data-page/disaster-declarations-summaries-v2
 ### Census Bureau - Census County Data
-https://www.census.gov/data.html?utm_source=chatgpt.com
+https://www2.census.gov/programs-surveys/popest/datasets/
 
 ## Technology Stack
 
