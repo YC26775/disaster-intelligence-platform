@@ -13,6 +13,14 @@ To solve this, you need to abandon the idea of a direct join and instead use a d
 ## 1. Build a Canonical County Dimension (The Crosswalk):
 Instead of relying on raw FIPS codes, you must create a dim_county table. This acts as a "crosswalk" or dictionary. You will download the Census Bureau's County Relationship Files (which track FIPS changes over time). This table will map every historical, alternate, or deprecated FIPS code to one single, stable canonical_county_id.
 
+### State relation data sources:
+The ANSI State File(State and State Equivalents):  
+https://www.census.gov/library/reference/code-lists/ansi.html  
+  
+The Region/Division File:  
+https://www.census.gov/programs-surveys/popest/geographies/reference-files.html
+
+
 ## 1.5 The NOAA Zone-to-County Crosswalk:
 You do not filter out the 'Z' events permanently. Instead, you need a second crosswalk table.
 
