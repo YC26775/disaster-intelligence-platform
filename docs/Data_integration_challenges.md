@@ -4,12 +4,31 @@ You cannot just pad the state and county codes with zeros, merge them, and use t
 # 2. The NOAA ↔ FEMA "Missing Link"
 There is no ID that connects a specific NOAA weather event to a FEMA disaster declaration. Furthermore, they measure different things: NOAA records a physical weather event (a storm hitting a town), while FEMA records a political/administrative act (a governor requesting federal money for a region). You cannot do a row-to-row join between storm_events and fema_declarations.
 
-# 3. The Implementation Plan
+# 3. NOAA Zone-to-County Crosswalk
+A Zone FIPS code and a County FIPS code are completely different systems. If a Blizzard happens in "Zone 015" and you try to map that directly to your Census county data, you will accidentally assign that blizzard to whatever random county happens to have the FIPS code 015. It will corrupt your data.
+
+# The Implementation Plan
 To solve this, you need to abandon the idea of a direct join and instead use a dimensional modeling approach. You will build a central "spine" for your geography and time, and attach NOAA and FEMA data to that spine independently.
 
 ## 1. Build a Canonical County Dimension (The Crosswalk):
 Instead of relying on raw FIPS codes, you must create a dim_county table. This acts as a "crosswalk" or dictionary. You will download the Census Bureau's County Relationship Files (which track FIPS changes over time). This table will map every historical, alternate, or deprecated FIPS code to one single, stable canonical_county_id.
 
+## 1.5 The NOAA Zone-to-County Crosswalk:
+You do not filter out the 'Z' events permanently. Instead, you need a second crosswalk table.
+
+The National Weather Service publishes a "Public Zone to County Correlation File" (often found as a text/CSV file on the NWS GIS page). Because a single weather zone often overlaps multiple counties, this file maps every zone_fips to its constituent county_fips.
+
+Your new pipeline for NOAA looks like this:
+### Split:
+Separate NOAA events into two buckets: 'C' events and 'Z' events.
+### Pass 'C' through:
+Send the 'C' events straight to your Census dim_county crosswalk.
+### Explode 'Z':
+Join your 'Z' events to the NWS Zone-to-County Correlation file. If a blizzard hit Zone A, and Zone A covers Counties 1, 2, and 3, your database will create three rows (one for each county).
+### Merge:
+Now that your 'Z' events have actual County FIPS codes, you pass them into your Census dim_county crosswalk just like the others.
+
+This way, every disaster—whether it's a localized tornado or a sprawling blizzard—gets accurately mapped to the modern county map.
 ## 2. Clean and Route the Fact Tables:
 Process your storm_events and fema_declarations tables independently.Read the raw cz_fips / fips_county_code from both.Look up the code in your dim_county crosswalk to assign the stable canonical_county_id.Crucial for NOAA: Filter out cz_type = 'Z' (Forecast Zones) and only keep cz_type = 'C' (Counties) so you are comparing apples to apples. If you leave Zones in, your county rankings will be severely skewed.
 
