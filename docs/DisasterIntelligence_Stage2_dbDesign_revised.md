@@ -29,6 +29,9 @@ classDiagram
         +char5 FIPS [PK]
         +varchar CountyName
         +char2 StateCode [FK]
+        CentroidLat
+        CentroidLon
+        IsHistorical BOOLEAN
     }
     class CountyFipsCrosswalk {
         +char5 RawFIPS [PK]
@@ -255,9 +258,12 @@ State(
 )
 
 County(
-    FIPS: CHAR(5) [PK],
-    CountyName: VARCHAR(100),
-    StateCode: CHAR(2) [FK to State.StateCode]
+    FIPS         CHAR(5)      PRIMARY KEY,   -- current canonical 5-digit code
+    CountyName   VARCHAR(100) NOT NULL,
+    StateCode    CHAR(2)      NOT NULL REFERENCES State(StateCode),
+    CentroidLat  DECIMAL(9,6),              -- optional, from Gazetteer
+    CentroidLon  DECIMAL(9,6),
+    IsHistorical BOOLEAN      NOT NULL DEFAULT FALSE  -- TRUE for retired split/merged codes kept for lineage
 )
 
 CountyFipsCrosswalk(
