@@ -21,9 +21,11 @@ The original design was strong on normalization and correctly avoided a NOAA↔F
 ```mermaid
 classDiagram
     class State {
-        +char2 StateCode [PK]
-        +varchar StateName
-        +varchar CensusRegion
+        StateCode [PK]
+        StateFIPS
+        StateName
+        CensusRegion
+        CensusDivision
     }
     class County {
         +char5 FIPS [PK]
@@ -31,7 +33,7 @@ classDiagram
         +char2 StateCode [FK]
         CentroidLat
         CentroidLon
-        IsHistorical BOOLEAN
+        IsHistorical
     }
     class CountyFipsCrosswalk {
         +char5 RawFIPS [PK]
@@ -251,10 +253,12 @@ All attributes are facts about a single query and depend only on the key. In 3NF
 ## Relational Schema
 
 ```text
-State(
-    StateCode: CHAR(2) [PK],
-    StateName: VARCHAR(50),
-    CensusRegion: VARCHAR(20)
+State (
+    StateCode      CHAR(2)      PRIMARY KEY,          -- USPS postal, e.g. 'TX'
+    StateFIPS      CHAR(2)      NOT NULL UNIQUE,      -- numeric FIPS, e.g. '48'  <-- the bridge
+    StateName      VARCHAR(50)  NOT NULL,
+    CensusRegion   VARCHAR(20),                       -- NULL for PR/territories
+    CensusDivision VARCHAR(30)                        -- NULL for PR/territories
 )
 
 County(
