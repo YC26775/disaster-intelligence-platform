@@ -23,18 +23,30 @@ https://www.census.gov/programs-surveys/popest/geographies/reference-files.html
 ### County relation data sources:
 National Counties Gazetteer File:  
 https://www.census.gov/geographies/reference-files/time-series/geo/gazetteer-files.2025.html#list-tab-264479560  
-#### Inject the Historical FIPS Traps (retired county FIPS)
+#### add split/regroup legacy codes to County as historical (resolve to themselves)
 ```sql
-INSERT INTO County (FIPS, CountyName, StateCode, CentroidLat, CentroidLon, IsHistorical)
-VALUES 
--- Shannon County, SD (Renamed to Oglala Lakota 46102 in 2015)
-('46113', 'Shannon County', 'SD', 43.3323, -102.5535, TRUE),
-
--- Dade County, FL (Renamed to Miami-Dade 12086 in 1997)
-('12025', 'Dade County', 'FL', 25.7617, -80.1918, TRUE),
-
--- Bedford City, VA (Merged into Bedford County 51019 in 2013)
-('51515', 'Bedford City', 'VA', 37.3308, -79.5230, TRUE);
+INSERT INTO County (FIPS, CountyName, StateCode, CentroidLat, CentroidLon, IsHistorical) VALUES
+ ('09001','Fairfield County','CT',NULL,NULL,TRUE),
+ ('09003','Hartford County','CT',NULL,NULL,TRUE),
+ ('09005','Litchfield County','CT',NULL,NULL,TRUE),
+ ('09007','Middlesex County','CT',NULL,NULL,TRUE),
+ ('09009','New Haven County','CT',NULL,NULL,TRUE),
+ ('09011','New London County','CT',NULL,NULL,TRUE),
+ ('09013','Tolland County','CT',NULL,NULL,TRUE),
+ ('09015','Windham County','CT',NULL,NULL,TRUE),
+ ('02261','Valdez-Cordova Census Area','AK',NULL,NULL,TRUE);
+```
+### CountyFipsCrosswalk relation data sources:
+They are only a few after 1996 so hard-coded data is acceptable.
+```text
+ rawfips | canonicalfips | changetype | censuseffective | noaaeffective |                      note                       
+---------+---------------+------------+-----------------+---------------+-------------------------------------------------
+ 51560   | 51005         | merge      | 2001-07-01      |               | Clifton Forge City merged into Alleghany County
+ 46113   | 46102         | rename     | 2015-05-01      | 2015-10-01    | Shannon County renamed to Oglala Lakota County
+ 12025   | 12086         | rename     | 1997-07-22      |               | Dade County renamed to Miami-Dade County
+ 51515   | 51019         | merge      | 2013-07-01      |               | Bedford City merged into Bedford County
+ 02270   | 02158         | rename     | 2015-07-01      |               | Wade Hampton Census Area renamed to Kusilvak
+(5 rows)
 ```
 
 ## 1.5 The NOAA Zone-to-County Crosswalk:
