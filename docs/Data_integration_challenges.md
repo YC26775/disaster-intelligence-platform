@@ -11,7 +11,9 @@ A Zone FIPS code and a County FIPS code are completely different systems. If a B
 To solve this, you need to abandon the idea of a direct join and instead use a dimensional modeling approach. You will build a central "spine" for your geography and time, and attach NOAA and FEMA data to that spine independently.
 
 ## 1. Build a Canonical County Dimension (The Crosswalk):
-Instead of relying on raw FIPS codes, you must create a dim_county table. This acts as a "crosswalk" or dictionary. You will download the Census Bureau's County Relationship Files (which track FIPS changes over time). This table will map every historical, alternate, or deprecated FIPS code to one single, stable canonical_county_id.
+Instead of relying on raw FIPS codes, you must create a dim_county table. This acts as a "crosswalk" or dictionary. You will download the Census Bureau's County Relationship Files (which track FIPS changes over time). This table will map every historical, alternate, or deprecated FIPS code to one single, stable canonical_county_id.  
+
+### rename/merge → crosswalk; split/regroup → historical County row
 
 ### State relation data sources:
 The ANSI State File(State and State Equivalents):  
