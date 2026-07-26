@@ -7,6 +7,25 @@ There is no ID that connects a specific NOAA weather event to a FEMA disaster de
 # 3. NOAA Zone-to-County Crosswalk
 A Zone FIPS code and a County FIPS code are completely different systems. If a Blizzard happens in "Zone 015" and you try to map that directly to your Census county data, you will accidentally assign that blizzard to whatever random county happens to have the FIPS code 015. It will corrupt your data.
 
+## 3.1 Issue: NOAA storm_events database corrupt fips where cz_type = 'C'
+**Explain**: cz_type = 'C' in NOAA database but those fips does not exist in the canonical county fips database, those are NOAA-specific forecast zones nubmers intead of real fips.  
+
+**Solve**: might need to quaratine the corrupt data.  
+```sql
+-- Every county-coded NOAA FIPS that resolves to NOTHING:
+-- not a current/historical county, and not a crosswalk source.
+-- should return 0.
+SELECT
+    LPAD(se.state_fips::text,2,'0') || LPAD(se.cz_fips::text,3,'0') AS raw_fips,
+    MIN(se.state) AS state, MIN(se.cz_name) AS cz_name, COUNT(*) AS n_events
+FROM storm_events se
+WHERE se.cz_type = 'C'
+  AND LPAD(se.state_fips::text,2,'0') || LPAD(se.cz_fips::text,3,'0') NOT IN (SELECT fips FROM county)
+  AND LPAD(se.state_fips::text,2,'0') || LPAD(se.cz_fips::text,3,'0') NOT IN (SELECT rawfips FROM countyfipscrosswalk)
+GROUP BY 1
+ORDER BY n_events DESC;
+```
+
 # The Implementation Plan
 To solve this, you need to abandon the idea of a direct join and instead use a dimensional modeling approach. You will build a central "spine" for your geography and time, and attach NOAA and FEMA data to that spine independently.
 
