@@ -38,6 +38,9 @@ classDiagram
     class CountyFipsCrosswalk {
         +char5 RawFIPS [PK]
         +char5 CanonicalFIPS [FK]
+        +varchar ChangeType
+        date CensusEffective
+        date NoaaEffective
         +varchar Note
     }
     class CountyDemographic {
@@ -271,9 +274,12 @@ County(
 )
 
 CountyFipsCrosswalk(
-    RawFIPS: CHAR(5) [PK],
-    CanonicalFIPS: CHAR(5) [FK to County.FIPS],
-    Note: VARCHAR(100)
+    RawFIPS            CHAR(5)     PRIMARY KEY,        
+    CanonicalFIPS      CHAR(5)     NOT NULL REFERENCES County(FIPS),
+    ChangeType         VARCHAR(10) NOT NULL,           
+    CensusEffective    DATE,                           
+    NoaaEffective      DATE,                           
+    Note               VARCHAR(120)
 )
 
 CountyDemographic(
