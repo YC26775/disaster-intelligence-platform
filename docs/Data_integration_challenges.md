@@ -22,7 +22,7 @@ https://www.census.gov/programs-surveys/popest/geographies/reference-files.html
 
 ### County relation data sources:
 National Counties Gazetteer File:  
-https://www.census.gov/geographies/reference-files/time-series/geo/gazetteer-files.2020.html  
+https://www.census.gov/geographies/reference-files/time-series/geo/gazetteer-files.2025.html#list-tab-264479560  
 #### Inject the Historical FIPS Traps (retired county FIPS)
 ```sql
 INSERT INTO County (FIPS, CountyName, StateCode, CentroidLat, CentroidLon, IsHistorical)
