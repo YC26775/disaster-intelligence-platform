@@ -20,6 +20,22 @@ https://www.census.gov/library/reference/code-lists/ansi.html
 The Region/Division File:  
 https://www.census.gov/programs-surveys/popest/geographies/reference-files.html
 
+### County relation data sources:
+National Counties Gazetteer File:  
+https://www.census.gov/geographies/reference-files/time-series/geo/gazetteer-files.2020.html  
+#### Inject the Historical FIPS Traps (retired county FIPS)
+```sql
+INSERT INTO County (FIPS, CountyName, StateCode, CentroidLat, CentroidLon, IsHistorical)
+VALUES 
+-- Shannon County, SD (Renamed to Oglala Lakota 46102 in 2015)
+('46113', 'Shannon County', 'SD', 43.3323, -102.5535, TRUE),
+
+-- Dade County, FL (Renamed to Miami-Dade 12086 in 1997)
+('12025', 'Dade County', 'FL', 25.7617, -80.1918, TRUE),
+
+-- Bedford City, VA (Merged into Bedford County 51019 in 2013)
+('51515', 'Bedford City', 'VA', 37.3308, -79.5230, TRUE);
+```
 
 ## 1.5 The NOAA Zone-to-County Crosswalk:
 You do not filter out the 'Z' events permanently. Instead, you need a second crosswalk table.
