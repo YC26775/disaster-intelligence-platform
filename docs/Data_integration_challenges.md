@@ -25,22 +25,28 @@ https://www.census.gov/programs-surveys/popest/geographies/reference-files.html
 ### County relation data sources:
 National Counties Gazetteer File:  
 https://www.census.gov/geographies/reference-files/time-series/geo/gazetteer-files.2025.html#list-tab-264479560  
-#### add split/regroup legacy codes to County as historical (resolve to themselves)
+#### Manually add split/regroup legacy codes to County as historical (resolve to themselves) as below
 ```sql
-INSERT INTO County (FIPS, CountyName, StateCode, CentroidLat, CentroidLon, IsHistorical) VALUES
- ('09001','Fairfield County','CT',NULL,NULL,TRUE),
- ('09003','Hartford County','CT',NULL,NULL,TRUE),
- ('09005','Litchfield County','CT',NULL,NULL,TRUE),
- ('09007','Middlesex County','CT',NULL,NULL,TRUE),
- ('09009','New Haven County','CT',NULL,NULL,TRUE),
- ('09011','New London County','CT',NULL,NULL,TRUE),
- ('09013','Tolland County','CT',NULL,NULL,TRUE),
- ('09015','Windham County','CT',NULL,NULL,TRUE),
- ('02261','Valdez-Cordova Census Area','AK',NULL,NULL,TRUE);
+ fips  |                 countyname                  | statecode | centroidlat | centroidlon | ishistorical 
+-------+---------------------------------------------+-----------+-------------+-------------+--------------
+ 09001 | Fairfield County                            | CT        |             |             | t
+ 09003 | Hartford County                             | CT        |             |             | t
+ 09005 | Litchfield County                           | CT        |             |             | t
+ 09007 | Middlesex County                            | CT        |             |             | t
+ 09009 | New Haven County                            | CT        |             |             | t
+ 09011 | New London County                           | CT        |             |             | t
+ 09013 | Tolland County                              | CT        |             |             | t
+ 09015 | Windham County                              | CT        |             |             | t
+ 02261 | Valdez-Cordova Census Area                  | AK        |             |             | t
+ 02232 | Skagway-Hoonah-Angoon Census Area           | AK        |             |             | t
+ 02280 | Wrangell-Petersburg Census Area             | AK        |             |             | t
+ 02201 | Prince of Wales-Outer Ketchikan Census Area | AK        |             |             | t
+(12 rows)
+
 ```
 ### CountyFipsCrosswalk relation data sources:
 They are only a few after 1996 so hard-coded data is acceptable.
-```text
+```sql
  rawfips | canonicalfips | changetype | censuseffective | noaaeffective |                      note                       
 ---------+---------------+------------+-----------------+---------------+-------------------------------------------------
  51560   | 51005         | merge      | 2001-07-01      |               | Clifton Forge City merged into Alleghany County
