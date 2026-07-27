@@ -8,9 +8,11 @@ There is no ID that connects a specific NOAA weather event to a FEMA disaster de
 A Zone FIPS code and a County FIPS code are completely different systems. If a Blizzard happens in "Zone 015" and you try to map that directly to your Census county data, you will accidentally assign that blizzard to whatever random county happens to have the FIPS code 015. It will corrupt your data.
 
 ## 3.1 Issue: NOAA storm_events database corrupt fips where cz_type = 'C'
-**Explain**: cz_type = 'C' in NOAA database but those fips does not exist in the canonical county fips database, those are NOAA-specific forecast zones nubmers intead of real fips.  
+**Lesson Learned**: cz_type in NOAA's raw data is not fully trustworthy  
+**Preferred Design**
+ - Tier 1 — deterministic resolution: build the 5-digit code, resolve through the crosswalk, validate against County. Anything that resolves, loads. (This handles the ~99% that are fine.)
+ - Tier 2 — safe fallback for the misses: attempt an exact, normalized name match against County for the same state, and only accept it when it's unambiguous — exactly one county in that state matches the cleaned name. One match → load it, and tag the row so you know it came from a fallback, not a clean code. Zero matches, or two-plus matches, or a multi-name zone string → quarantine with a reason code.
 
-**Solve**: might need to quaratine the corrupt data.  
 ```sql
 -- Every county-coded NOAA FIPS that resolves to NOTHING:
 -- not a current/historical county, and not a crosswalk source.
@@ -25,6 +27,30 @@ WHERE se.cz_type = 'C'
 GROUP BY 1
 ORDER BY n_events DESC;
 ```
+
+### 1. Puerto Rico (99xxx): a NOAA-specific coding quirk, not real FIPS
+**Explain**:  
+  > for PR (and other non-CONUS areas), NOAA's Storm Events data does not populate cz_fips with the real county/municipio FIPS. It uses an internal NWS zone/forecast-area numbering under a 99 (or other pseudo) state prefix, even on rows where cz_type = 'C'. So 99011 is NOAA's internal code for the Carolina area, not a Census FIPS you can join on. 
+
+**Solve**:  
+  > 1. Quaratine the corrupt data and safely check by human later or  
+  > 2. NOAA-specific PR crosswalk by name (use cz_name and state to look up the correct FIPS) but need to make sure the cz_name is clean cause some of them are actually NOAA forecast zones.
+
+### 1. Alaska (02xxx): confirmed zone data mislabeled as county
+**Explain**:  
+  > cz_type = 'C' in NOAA database but those fips does not exist in the canonical county fips database, those are NOAA-specific forecast zones nubmers intead of real fips.  
+
+**Solve**:  
+  > 1. Quaratine the corrupt data and safely check by human later(preferred) or  
+  > 2. NOAA Zone-to-County Crosswalk
+
+### 1. Oklahoma (40xxx): the actual bug
+**Explain**:  
+  > They are real, current, ordinary counties that absolutely exist in County table. However, Real US county FIPS county-portions are almost always odd but they're all even.
+
+**Solve**:  
+  > 1. Quaratine the corrupt data and safely check by human later(preferred) or  
+  > 2. Look up the FIPS by name of county and state instead and replace the wrong FIPS.
 
 # The Implementation Plan
 To solve this, you need to abandon the idea of a direct join and instead use a dimensional modeling approach. You will build a central "spine" for your geography and time, and attach NOAA and FEMA data to that spine independently.
