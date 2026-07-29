@@ -101,6 +101,8 @@ They are only a few after 1996 so hard-coded data is acceptable.
  02270   | 02158         | rename     | 2015-07-01      |               | Wade Hampton Census Area renamed to Kusilvak
 (5 rows)
 ```
+### CountyDemographic relation data sources:
+https://www2.census.gov/programs-surveys/popest/datasets/
 
 ## 1.5 The NOAA Zone-to-County Crosswalk:
 You do not filter out the 'Z' events permanently. Instead, you need a second crosswalk table.
