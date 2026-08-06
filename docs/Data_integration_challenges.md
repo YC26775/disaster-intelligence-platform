@@ -161,6 +161,37 @@ FROM (
 LEFT JOIN countyfipscrosswalk x ON x.rawfips = raw.fips
 GROUP BY COALESCE(x.canonicalfips, raw.fips), raw.year;   -- collapse merges by summing
 ```
+#### old data format
+For the old data like 1990-1999, the data format is txt file.
+Use the following parser:  
+```sql
+DROP TABLE IF EXISTS staging_co9910_raw;
+CREATE TABLE staging_co9910_raw (line TEXT);
+\copy staging_co9910_raw(line) FROM PROGRAM 'tr -d "\r" < /CO-99-10.txt' WITH (FORMAT csv, DELIMITER E'\x02', QUOTE E'\x01', ESCAPE E'\x01');
+```
+Then insert the raw data into **CountyDemographic**:
+```sql
+INSERT INTO CountyDemographic (FIPS, VintageYear, Source, Population)
+SELECT
+    COALESCE(x.canonicalfips, p.raw_fips) AS fips,
+    p.year,
+    'CO-99-10' AS source,
+    SUM(p.total_pop)::int AS population           -- collapse merges by summing
+FROM (
+    SELECT
+        arr[1]::int AS year,
+        arr[2]      AS raw_fips,
+        arr[3]::int+arr[4]::int+arr[5]::int+arr[6]::int
+       +arr[7]::int+arr[8]::int+arr[9]::int+arr[10]::int AS total_pop
+    FROM (
+        SELECT regexp_split_to_array(btrim(line, E' \r\t'), '\s+') AS arr
+        FROM staging_co9910_raw
+        WHERE line ~ '^\s*199[6-9]\s'             -- 1996–1999 only
+    ) s
+) p
+LEFT JOIN countyfipscrosswalk x ON x.rawfips = p.raw_fips
+GROUP BY COALESCE(x.canonicalfips, p.raw_fips), p.year;
+```
 
 ## 1.5 The NOAA Zone-to-County Crosswalk:
 You do not filter out the 'Z' events permanently. Instead, you need a second crosswalk table.
