@@ -131,7 +131,34 @@ FROM (
 LEFT JOIN countyfipscrosswalk x ON x.rawfips = raw.fips;
 ```
 #### edge case:
-2000-2010 data: in **countyfipscrosswalk**, 51515 merged to 51019 on 2013-07-01 but the raw data has data for both fips. Hence, after resolving throgh the crosswalk, 51019 will have two PK which was rejected by the relation.
+2000-2010 data: in **countyfipscrosswalk**, 51515 merged to 51019 on 2013-07-01 but the raw data has data for both fips. Hence, after resolving throgh the crosswalk, 51019 will have two PK which was rejected by the relation.  
+
+The fix: sum the collapsed rows. 
+```sql
+INSERT INTO CountyDemographic (FIPS, VintageYear, Source, Population)
+SELECT
+    COALESCE(x.canonicalfips, raw.fips) AS fips,
+    raw.year,
+    'PEP-V2010' AS source,
+    SUM(raw.pop)::INT AS population           -- sum parts that resolve to the same county
+FROM (
+    SELECT
+        LPAD(c.state::text, 2, '0') || LPAD(c.county::text, 3, '0') AS fips,
+        v.year,
+        v.pop
+    FROM staging_co_est2010_alldata c
+    CROSS JOIN LATERAL (VALUES
+        (2000, c.popestimate2000), (2001, c.popestimate2001),
+        (2002, c.popestimate2002), (2003, c.popestimate2003),
+        (2004, c.popestimate2004), (2005, c.popestimate2005),
+        (2006, c.popestimate2006), (2007, c.popestimate2007),
+        (2008, c.popestimate2008), (2009, c.popestimate2009)
+    ) AS v(year, pop)
+    WHERE c.sumlev = 50
+) raw
+LEFT JOIN countyfipscrosswalk x ON x.rawfips = raw.fips
+GROUP BY COALESCE(x.canonicalfips, raw.fips), raw.year;   -- collapse merges by summing
+```
 
 ## 1.5 The NOAA Zone-to-County Crosswalk:
 You do not filter out the 'Z' events permanently. Instead, you need a second crosswalk table.
