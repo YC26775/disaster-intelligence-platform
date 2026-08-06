@@ -133,6 +133,8 @@ LEFT JOIN countyfipscrosswalk x ON x.rawfips = raw.fips;
 #### edge case:
 2000-2010 data: in **countyfipscrosswalk**, 51515 merged to 51019 on 2013-07-01 but the raw data has data for both fips. Hence, after resolving throgh the crosswalk, 51019 will have two PK which was rejected by the relation.  
 
+lesson learned: in **countyfipscrosswalk**, for those having **changetype** as merge can have duplicate PK after inserting.  
+
 The fix: sum the collapsed rows. 
 ```sql
 INSERT INTO CountyDemographic (FIPS, VintageYear, Source, Population)
