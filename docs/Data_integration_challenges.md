@@ -210,7 +210,7 @@ Now that your 'Z' events have actual County FIPS codes, you pass them into your 
 
 This way, every disaster—whether it's a localized tornado or a sprawling blizzard—gets accurately mapped to the modern county map.
 ## 2. Clean and Route the Fact Tables:
-Process your storm_events and fema_declarations tables independently.Read the raw cz_fips / fips_county_code from both.Look up the code in your dim_county crosswalk to assign the stable canonical_county_id.Crucial for NOAA: Filter out cz_type = 'Z' (Forecast Zones) and only keep cz_type = 'C' (Counties) so you are comparing apples to apples. If you leave Zones in, your county rankings will be severely skewed.
+Process your storm_events and fema_declarations tables independently.Read the raw cz_fips / fips_county_code from both.Look up the code in your dim_county crosswalk to assign the stable canonical_county_id.~~Crucial for NOAA: Filter out cz_type = 'Z' (Forecast Zones) and only keep cz_type = 'C' (Counties) so you are comparing apples to apples. If you leave Zones in, your county rankings will be severely skewed.~~
 
 ## 3. Harmonize the Disaster Taxonomy:
 FEMA and NOAA use different names for the same events. You need to create a dim_disaster_type table that maps FEMA's incident_type (e.g., "Hurricane") and NOAA's event_type (e.g., "Hurricane (Typhoon)") to a shared category like "Tropical Cyclone".
