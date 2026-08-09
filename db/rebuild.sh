@@ -42,6 +42,24 @@ step()    { echo; echo ">>> $*"; }
 bytecut() { LC_ALL=C cut "$@"; }
 bytetr()  { LC_ALL=C tr  "$@"; }
 
+if ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
+  echo "Postgres container '$CONTAINER' is not running." >&2
+  echo "Start it with:  docker compose up -d" >&2
+  exit 1
+fi
+
+# First run after `compose up` can race the server's own startup.
+for _ in $(seq 1 30); do
+  docker exec "$CONTAINER" pg_isready -U "$DBUSER" -q && break
+  sleep 1
+done
+
+if ! docker exec "$CONTAINER" psql -U "$DBUSER" -lqtA -F'|' | cut -d'|' -f1 | grep -qx "$DB"; then
+  echo "Database '$DB' does not exist." >&2
+  echo "Create it with:  docker exec $CONTAINER psql -U $DBUSER -c 'CREATE DATABASE $DB;'" >&2
+  exit 1
+fi
+
 need() { [ -f "$1" ] || { echo "MISSING SOURCE FILE: $1" >&2; echo "See db/README.md for download URLs." >&2; exit 1; }; }
 need "$CENSUS/state/national_state2020.txt"
 need "$CENSUS/state/state-geocodes-v2025.csv"

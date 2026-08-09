@@ -3,10 +3,56 @@
 The whole database is rebuildable from raw government source files and the SQL in this
 directory. Nothing here is hand-edited state.
 
+## Quickstart (from nothing)
+
+**Prerequisites:** Docker Desktop, `bash`, and ~55 MB of source files (see
+[Source files](#source-files) — they are not in git).
+
 ```bash
-./db/rebuild.sh          # build or refresh (idempotent — safe to re-run)
-./db/rebuild.sh --drop   # tear down curated tables, then rebuild from scratch
+# 1. start Postgres (creates the `disaster` database on first run)
+docker volume create dip_pgdata          # only if it does not already exist
+docker compose up -d
+
+# 2. download the source files into $DATA_DIR  (see the table below)
+
+# 3. build everything: schema, dimensions, seeds, facts, then verify
+./db/rebuild.sh
 ```
+
+That is the whole process. `rebuild.sh` runs every migration, loader and seed in FK-safe
+order and finishes by asserting the result — you do **not** run anything in `migrations/`,
+`seeds/` or `load/` by hand.
+
+> **Already have a `dip-pg` container from `docker run`?** Compose will refuse to start with
+> `container name "/dip-pg" is already in use`. Either keep using the container you have
+> (`docker start dip-pg`) and ignore compose entirely, or hand it over to compose:
+>
+> ```bash
+> docker stop dip-pg && docker rm dip-pg   # data is in the dip_pgdata VOLUME, not the container
+> docker compose up -d
+> ```
+>
+> Removing the container does not touch the volume, so no data is lost.
+
+It stops with a clear message if the container is not running, the database does not exist,
+or a source file is missing. Success looks like:
+
+```
+Done. Every 'result' column above must read PASS.
+```
+
+If you do not see that line, it failed — scroll up, the error is printed. Leftover
+`staging_*` tables always mean the run aborted partway.
+
+**Re-running:**
+
+```bash
+./db/rebuild.sh          # refresh in place (idempotent, upserts)
+./db/rebuild.sh --drop   # tear down curated tables, rebuild from scratch
+```
+
+Use `--drop` when a source's *shape* changes, not just its values: the normal path upserts
+and therefore never deletes rows that vanished upstream.
 
 **Verified:** a `--drop` rebuild produces tables byte-identical (md5 of all rows) to the
 hand-built database, across `state`, `county`, `countyfipscrosswalk`, `countydemographic`,
@@ -53,16 +99,41 @@ and reissued upstream.
 
 ## Testing a from-scratch build
 
-No new container — same Postgres, a throwaway database:
+To prove the rebuild works without touching your working database, point it at a throwaway
+one. **No new container needed** — a database already isolates everything.
 
 ```bash
+# 1. create an empty database
 docker exec dip-pg psql -U postgres -c "CREATE DATABASE dip_test;"
-DB=dip_test ./db/rebuild.sh                       # every result must read PASS
-docker exec -it dip-pg psql -U postgres -d dip_test   # poke around
+
+# 2. build into it — DB= is the only change; `disaster` is never opened
+DB=dip_test ./db/rebuild.sh
+
+# 3. inspect it (\q to exit — an open session blocks the drop in step 4)
+docker exec -it dip-pg psql -U postgres -d dip_test
+
+# 4. delete it
 docker exec dip-pg psql -U postgres -c "DROP DATABASE dip_test;"
 ```
 
-`DB=dip_test` is the only change — your real `disaster` database is never opened.
+If step 4 fails with `database "dip_test" is being accessed by other users`, a psql session
+is still attached. Force it:
+
+```bash
+docker exec dip-pg psql -U postgres \
+  -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='dip_test';" \
+  -c "DROP DATABASE dip_test;"
+```
+
+Expected row counts on success:
+
+| table | rows | | table | rows |
+| :-- | --: | :-- | :-- | --: |
+| `state` | 57 | | `raw.fema_declarations` | 70,088 |
+| `county` | 3,234 | | `femadisaster` | 5,214 |
+| `countyfipscrosswalk` | 5 | | `femacountydesignation` | 67,304 |
+| `countydemographic` | 94,270 | | `femaareadesignation` | 1,598 |
+| `staging_*` | 0 | | `etl.reject_rows` | 349 |
 
 ## Source files
 
