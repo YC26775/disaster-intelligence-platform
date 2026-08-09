@@ -27,3 +27,11 @@ datasets/processed/
 # Build
 dist/
 build/
+
+# Raw source data — large and freely re-downloadable (see db/README.md).
+# Scoped to data directories on purpose: small curated reference files
+# elsewhere in the repo SHOULD be committed.
+database_localTesting/
+db/data/
+datasets/**/*.csv
+datasets/**/*.txt

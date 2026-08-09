@@ -1,0 +1,78 @@
+-- =====================================================================
+-- verify_fema.sql -- acceptance tests. Run after load_fema.sql.
+-- Every row below should print PASS.
+-- =====================================================================
+
+\echo '=== Row counts + full reconciliation to the raw table ==='
+SELECT 'femadisaster'          AS tbl, count(*) AS actual, 5214  AS expected,
+       CASE WHEN count(*)=5214  THEN 'PASS' ELSE 'FAIL' END AS result FROM femadisaster
+UNION ALL SELECT 'femacountydesignation', count(*), 67304,
+       CASE WHEN count(*)=67304 THEN 'PASS' ELSE 'FAIL' END FROM femacountydesignation
+UNION ALL SELECT 'femaareadesignation',   count(*), 1598,
+       CASE WHEN count(*)=1598  THEN 'PASS' ELSE 'FAIL' END FROM femaareadesignation
+UNION ALL SELECT 'reject_rows (FEMA)',    count(*), 349,
+       CASE WHEN count(*)=349   THEN 'PASS' ELSE 'FAIL' END FROM reject_rows WHERE sourcesystem='FEMA';
+
+\echo '=== Nothing lost: curated + rejects + collapse = 70,088 raw rows ==='
+SELECT (SELECT count(*) FROM raw.fema_declarations)                                   AS raw_rows,
+       (SELECT count(*) FROM raw.fema_declarations WHERE fips_county_code<>'000')
+         - (SELECT count(*) FROM reject_rows WHERE sourcesystem='FEMA')
+         - (SELECT count(*) FROM femacountydesignation)                           AS absorbed_by_collapse,
+       CASE WHEN (SELECT count(*) FROM raw.fema_declarations) =
+                 (SELECT count(*) FROM femacountydesignation)
+               + (SELECT count(*) FROM femaareadesignation)
+               + (SELECT count(*) FROM reject_rows WHERE sourcesystem='FEMA')
+               + 837
+            THEN 'PASS' ELSE 'FAIL' END AS result;
+
+\echo '=== Every raw disaster survived dedup ==='
+SELECT CASE WHEN (SELECT count(DISTINCT disaster_number) FROM raw.fema_declarations)
+                = (SELECT count(*) FROM femadisaster)
+            THEN 'PASS' ELSE 'FAIL' END AS result;
+
+\echo '=== GUARDRAIL: no old FIPS survived into the fact table (crosswalk resolution worked) ==='
+SELECT CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS result, count(*) AS leaked_old_codes
+FROM femacountydesignation d JOIN countyfipscrosswalk x ON x.rawfips = d.fips;
+
+\echo '=== Crosswalk actually fired: canonical codes present, old codes absent ==='
+SELECT d.fips, count(*) AS n_disasters FROM femacountydesignation d
+WHERE d.fips IN ('46102','02158','12086','51019','51005') GROUP BY 1 ORDER BY 1;
+
+\echo '=== areakind split: 464 statewide / 1,134 sub_state ==='
+SELECT areakind, count(*) AS n,
+       CASE WHEN (areakind='statewide' AND count(*)=464)
+              OR (areakind='sub_state' AND count(*)=1134)
+            THEN 'PASS' ELSE 'FAIL' END AS result
+FROM femaareadesignation GROUP BY 1 ORDER BY 1;
+
+\echo '=== Quarantine contains ONLY the known category (territories / FAS) ==='
+SELECT rawpayload->>'state' AS st, count(*) AS n
+FROM reject_rows WHERE sourcesystem='FEMA' GROUP BY 1 ORDER BY n DESC;
+
+\echo '=== Referential integrity (FKs already enforce; belt and braces) ==='
+SELECT CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS orphan_county_designations
+FROM femacountydesignation d LEFT JOIN county c ON c.fips=d.fips WHERE c.fips IS NULL;
+
+\echo '=== Spot check: Harris County TX disaster history ==='
+SELECT d.disasternumber, fd.declarationtype, fd.incidenttype,
+       fd.declarationdate, d.iaprogramdeclared, d.paprogramdeclared
+FROM femacountydesignation d
+JOIN femadisaster fd USING (disasternumber)
+WHERE d.fips='48201' ORDER BY fd.declarationdate DESC LIMIT 8;
+
+\echo '=== The documented loss: 48 (disaster,county) pairs whose sub-areas disagreed ==='
+WITH r AS (
+  SELECT f.disaster_number,
+         COALESCE(x.canonicalfips,
+                  LPAD(f.fips_state_code,2,'0')||LPAD(f.fips_county_code,3,'0')) AS canon,
+         f.ih_program_declared||'/'||f.ia_program_declared||'/'||
+         f.pa_program_declared||'/'||f.hm_program_declared AS combo
+  FROM raw.fema_declarations f
+  LEFT JOIN countyfipscrosswalk x
+         ON x.rawfips = LPAD(f.fips_state_code,2,'0')||LPAD(f.fips_county_code,3,'0')
+  WHERE f.fips_county_code <> '000'
+)
+SELECT count(*) AS pairs_where_flags_were_ord, 48 AS expected,
+       CASE WHEN count(*)=48 THEN 'PASS' ELSE 'FAIL' END AS result
+FROM (SELECT disaster_number, canon FROM r
+      GROUP BY 1,2 HAVING count(DISTINCT combo) > 1) t;
