@@ -5,7 +5,7 @@
 --   femadisaster            : 1 row per disaster
 --   femacountydesignation   : 1 row per (disaster, county)   FIPS NOT NULL
 --   femaareadesignation     : 1 row per (disaster, state, place)  -- no county
---   reject_rows             : quarantine, shared with the NOAA loader
+--   etl.reject_rows         : quarantine, shared with the NOAA loader
 --
 -- Safe to re-run: every CREATE is IF NOT EXISTS.
 -- =====================================================================
@@ -85,7 +85,7 @@ CREATE INDEX IF NOT EXISTS femaareadesignation_statefips_idx
 --    The unique key makes re-running the loader idempotent instead of
 --    duplicating every reject on each pass.
 -- ---------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS reject_rows (
+CREATE TABLE IF NOT EXISTS etl.reject_rows (
     rejectid     BIGSERIAL   PRIMARY KEY,
     sourcesystem VARCHAR(20) NOT NULL,          -- 'FEMA' | 'NOAA'
     sourcekey    TEXT        NOT NULL,          -- natural id of the rejected row
@@ -96,6 +96,6 @@ CREATE TABLE IF NOT EXISTS reject_rows (
 );
 
 CREATE INDEX IF NOT EXISTS reject_rows_reason_idx
-    ON reject_rows (sourcesystem, reasoncode);
+    ON etl.reject_rows (sourcesystem, reasoncode);
 
 COMMIT;

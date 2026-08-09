@@ -11,17 +11,17 @@ UNION ALL SELECT 'femacountydesignation', count(*), 67304,
 UNION ALL SELECT 'femaareadesignation',   count(*), 1598,
        CASE WHEN count(*)=1598  THEN 'PASS' ELSE 'FAIL' END FROM femaareadesignation
 UNION ALL SELECT 'reject_rows (FEMA)',    count(*), 349,
-       CASE WHEN count(*)=349   THEN 'PASS' ELSE 'FAIL' END FROM reject_rows WHERE sourcesystem='FEMA';
+       CASE WHEN count(*)=349   THEN 'PASS' ELSE 'FAIL' END FROM etl.reject_rows WHERE sourcesystem='FEMA';
 
 \echo '=== Nothing lost: curated + rejects + collapse = 70,088 raw rows ==='
 SELECT (SELECT count(*) FROM raw.fema_declarations)                                   AS raw_rows,
        (SELECT count(*) FROM raw.fema_declarations WHERE fips_county_code<>'000')
-         - (SELECT count(*) FROM reject_rows WHERE sourcesystem='FEMA')
+         - (SELECT count(*) FROM etl.reject_rows WHERE sourcesystem='FEMA')
          - (SELECT count(*) FROM femacountydesignation)                           AS absorbed_by_collapse,
        CASE WHEN (SELECT count(*) FROM raw.fema_declarations) =
                  (SELECT count(*) FROM femacountydesignation)
                + (SELECT count(*) FROM femaareadesignation)
-               + (SELECT count(*) FROM reject_rows WHERE sourcesystem='FEMA')
+               + (SELECT count(*) FROM etl.reject_rows WHERE sourcesystem='FEMA')
                + 837
             THEN 'PASS' ELSE 'FAIL' END AS result;
 
@@ -47,7 +47,7 @@ FROM femaareadesignation GROUP BY 1 ORDER BY 1;
 
 \echo '=== Quarantine contains ONLY the known category (territories / FAS) ==='
 SELECT rawpayload->>'state' AS st, count(*) AS n
-FROM reject_rows WHERE sourcesystem='FEMA' GROUP BY 1 ORDER BY n DESC;
+FROM etl.reject_rows WHERE sourcesystem='FEMA' GROUP BY 1 ORDER BY n DESC;
 
 \echo '=== Referential integrity (FKs already enforce; belt and braces) ==='
 SELECT CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS orphan_county_designations

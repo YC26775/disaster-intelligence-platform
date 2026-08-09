@@ -40,11 +40,12 @@ if [ "${1:-}" = "--drop" ]; then
   step "Dropping curated tables (raw landing tables are left alone)"
   psql_c "DROP TABLE IF EXISTS femacountydesignation, femaareadesignation, femadisaster,
                                 countydemographic, countyfipscrosswalk, county, state,
-                                reject_rows CASCADE;"
+                                etl.reject_rows CASCADE;"
 fi
 
 # --- schema -----------------------------------------------------------
 step "Migrations"
+psql_f "$SCRIPT_DIR/migrations/000_schemas.sql"
 psql_f "$SCRIPT_DIR/migrations/001_dimensions.sql"
 psql_f "$SCRIPT_DIR/migrations/002_facts_fema.sql"
 

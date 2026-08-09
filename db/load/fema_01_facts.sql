@@ -123,7 +123,7 @@ ON CONFLICT (disasternumber, statefips, placecode) DO UPDATE SET
 -- All are territories / Freely Associated States absent from `county`:
 -- VI, GU, AS, MP (no counties loaded) and MH, FM, PW (not even in `state`).
 -- ---------------------------------------------------------------------
-INSERT INTO reject_rows (sourcesystem, sourcekey, reasoncode, rawpayload)
+INSERT INTO etl.reject_rows (sourcesystem, sourcekey, reasoncode, rawpayload)
 SELECT 'FEMA',
        f.id,
        'UNMAPPED_FIPS',
