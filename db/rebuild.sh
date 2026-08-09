@@ -17,15 +17,30 @@ set -euo pipefail
 CONTAINER="${CONTAINER:-dip-pg}"
 DB="${DB:-disaster}"
 DBUSER="${DBUSER:-postgres}"
-DATA_DIR="${DATA_DIR:-$HOME/Documents/projects/database_localTesting}"
+DATA_DIR="${DATA_DIR:-$HOME/Documents/projects/disaster-intelligence-platform_datasets}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CENSUS="$DATA_DIR/Census/relations"
 
-psql_f()  { docker exec -i "$CONTAINER" psql -U "$DBUSER" -d "$DB" -v ON_ERROR_STOP=1 -q -f - < "$1"; }
-psql_c()  { docker exec -i "$CONTAINER" psql -U "$DBUSER" -d "$DB" -v ON_ERROR_STOP=1 -q -c "$1"; }
-copy_in() { docker exec -i "$CONTAINER" psql -U "$DBUSER" -d "$DB" -v ON_ERROR_STOP=1 -q -c "\copy $1"; }
+# PGCLIENTENCODING is pinned so the result does not depend on the caller's
+# locale. The Gazetteer is genuinely UTF-8 (it carries "Doña Ana County"),
+# and without this psql would infer client_encoding from $LANG -- giving a
+# different answer in an interactive Terminal than in a CI runner.
+PSQL="docker exec -i -e PGCLIENTENCODING=UTF8 $CONTAINER psql -U $DBUSER -d $DB -v ON_ERROR_STOP=1 -q"
+psql_f()  { $PSQL -f - < "$1"; }
+psql_c()  { $PSQL -c "$1"; }
+copy_in() { $PSQL -c "\copy $1"; }
 step()    { echo; echo ">>> $*"; }
+
+# The three PEP demographic CSVs are LATIN-1, not UTF-8: every one contains
+# "Doña Ana County, NM" as the single byte 0xF1, which is invalid UTF-8.
+# Under a UTF-8 locale BSD `cut` validates multibyte input and dies with
+# "Illegal byte sequence"; under LC_ALL=C it slices bytes and just works.
+# Safe because the name columns are exactly what we cut OUT -- the columns
+# we keep (SUMLEV, STATE, COUNTY, POPESTIMATE*) are pure ASCII digits, so
+# nothing non-UTF-8 ever reaches Postgres.
+bytecut() { LC_ALL=C cut "$@"; }
+bytetr()  { LC_ALL=C tr  "$@"; }
 
 need() { [ -f "$1" ] || { echo "MISSING SOURCE FILE: $1" >&2; echo "See db/README.md for download URLs." >&2; exit 1; }; }
 need "$CENSUS/state/national_state2020.txt"
@@ -64,19 +79,19 @@ copy_in "staging_gazetteer_county FROM STDIN WITH (FORMAT csv, DELIMITER '|', HE
 
 # One line per row. Control-char delimiter/quote so nothing in the text is
 # ever interpreted; strip CR so the regex parser sees clean whitespace.
-tr -d '\r' < "$CENSUS/countydemographic/CO-99-10.txt" \
+bytetr -d '\r' < "$CENSUS/countydemographic/CO-99-10.txt" \
   | copy_in "staging_co9910_raw(line) FROM STDIN WITH (FORMAT csv, DELIMITER E'\x02', QUOTE E'\x01', ESCAPE E'\x01')"
 
 # Pre-cut to the columns we need. Safe: verified zero double-quotes in all
 # three files, so no field can contain an embedded comma.
 #   co-est00int-tot     : SUMLEV(1) STATE(4) COUNTY(5) POPESTIMATE2000-2009(9-18)
-cut -d, -f1,4,5,9-18  < "$CENSUS/countydemographic/co-est00int-tot.csv" \
+bytecut -d, -f1,4,5,9-18  < "$CENSUS/countydemographic/co-est00int-tot.csv" \
   | copy_in "staging_pep_v2010 FROM STDIN WITH (FORMAT csv, HEADER)"
 #   co-est2020-alldata  : SUMLEV(1) STATE(4) COUNTY(5) POPESTIMATE2010-2019(10-19)
-cut -d, -f1,4,5,10-19 < "$CENSUS/countydemographic/co-est2020-alldata.csv" \
+bytecut -d, -f1,4,5,10-19 < "$CENSUS/countydemographic/co-est2020-alldata.csv" \
   | copy_in "staging_pep_v2020 FROM STDIN WITH (FORMAT csv, HEADER)"
 #   co-est2025-alldata  : SUMLEV(1) STATE(4) COUNTY(5) POPESTIMATE2020-2025(9-14)
-cut -d, -f1,4,5,9-14  < "$CENSUS/countydemographic/co-est2025-alldata.csv" \
+bytecut -d, -f1,4,5,9-14  < "$CENSUS/countydemographic/co-est2025-alldata.csv" \
   | copy_in "staging_pep_v2025 FROM STDIN WITH (FORMAT csv, HEADER)"
 
 # --- census: transform (order is forced by the FKs) -------------------
@@ -89,16 +104,22 @@ psql_f "$SCRIPT_DIR/load/census_03_demographics.sql"    # then population
 psql_f "$SCRIPT_DIR/load/census_04_cleanup.sql"
 
 # --- fema -------------------------------------------------------------
-# Expects raw table `fema_declarations` to already exist. Load it with:
-#   docker exec -i dip-pg psql -U postgres -d disaster \
-#     -c "\copy raw.fema_declarations FROM STDIN WITH (FORMAT csv, HEADER)" \
-#     < "$DATA_DIR/FEMA/DisasterDeclarationsSummaries.csv"
+# If the source CSV is present, mirror it into raw (full replace) first;
+# otherwise fall back to whatever is already in raw.fema_declarations so a
+# refresh still works without the 22 MB file on disk.
+FEMA_CSV="$DATA_DIR/FEMA/DisasterDeclarationsSummaries.csv"
+if [ -f "$FEMA_CSV" ]; then
+  step "Mirroring FEMA source into raw"
+  psql_f "$SCRIPT_DIR/load/fema_00_raw.sql"
+  copy_in "raw.fema_declarations FROM STDIN WITH (FORMAT csv, HEADER)" < "$FEMA_CSV"
+fi
+
 if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
      "SELECT to_regclass('raw.fema_declarations') IS NOT NULL" | grep -q t; then
   step "Loading FEMA facts"
   psql_f "$SCRIPT_DIR/load/fema_01_facts.sql"
 else
-  step "SKIPPING FEMA -- raw table fema_declarations not found"
+  step "SKIPPING FEMA -- no source CSV and no raw.fema_declarations table"
 fi
 
 # --- verify -----------------------------------------------------------

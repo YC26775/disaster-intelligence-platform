@@ -12,6 +12,10 @@
 
 BEGIN;
 
+-- On a fresh database every DROP ... IF EXISTS emits a NOTICE. They are
+-- harmless but they bury real errors in the output, so quiet them here.
+SET LOCAL client_min_messages = warning;
+
 DROP TABLE IF EXISTS staging_state_ansi;
 CREATE UNLOGGED TABLE staging_state_ansi (
     statecode TEXT, statefips TEXT, statens TEXT, statename TEXT
