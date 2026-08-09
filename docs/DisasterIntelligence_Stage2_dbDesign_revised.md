@@ -18,6 +18,25 @@ The original design was strong on normalization and correctly avoided a NOAA↔F
 
 ---
 
+## Revision 2 — corrections from validation against loaded data
+
+The revision above was reasoned from the source documentation. The corrections below were found by testing the design against the **actual loaded rows** in the local Postgres instance (NOAA 1996: 48,534 events; FEMA: 70,088 rows / 5,214 disasters; Census: 94,270 county-year population rows). Every figure cited is measured, not estimated.
+
+| # | Issue | Severity | Correction |
+| :-- | :-- | :-- | :-- |
+| 8 | `UNIQUE(DisasterNumber, DesignatedArea)` **fails on real data** — 21 violating groups / 49 rows. `DesignatedArea` is not unique within a disaster because township names repeat across counties (disaster 4527 designates "Lincoln (Township of)" in six different SD counties). | **Critical** | `FemaCountyDesignation` regrained to **one row per disaster × county**, keyed `PRIMARY KEY (DisasterNumber, FIPS)`. The surrogate `DesignationID` is dropped — the natural key *is* the grain, and enforcing it in the database is what makes the grain non-violable. |
+| 9 | `fipsCountyCode = '000'` was treated as "statewide". It is not: of 1,598 such rows, only **464** are genuinely `Statewide`; the other **1,134** are **tribal/reservation** designations across 358 distinct areas (Navajo Nation, Colville Indian Reservation, Oglala Sioux Tribe, …). Flagging them `IsStatewide = true` would badly inflate any statewide-assistance metric. | **Critical** | Statewide is `fipsCountyCode = '000' AND placeCode = '0'`. Non-county designations moved to a separate `FemaAreaDesignation` relation with an explicit `AreaKind` (`'statewide'` \| `'tribal'`) instead of a boolean, so the third category is named rather than inferred from a NULL plus a false flag. |
+| 10 | NOAA `CZ_TYPE = 'C'` rows can carry a **zone number that collides with a real county FIPS**, resolving "successfully" to the wrong county. In Oklahoma 1996: 1,921 correct, 26 quarantined, and **28 silently mis-resolved** (`40025` labelled `OKLAHOMA` resolves to Cimarron County). A resolution-success check cannot detect this class. | **Critical** | ETL adds a **code↔name agreement check** after crosswalk resolution: if `CZ_NAME` does not match `County.CountyName` for the resolved FIPS, quarantine with reason `NAME_CODE_MISMATCH`. Resolution success is necessary but not sufficient. |
+| 11 | Zone exclusion was documented as a "coverage bias." Measured, it removes **entire disaster categories** from county grain: in 1996, Hurricane (Typhoon), Tropical Storm, Winter Storm, Blizzard, Ice Storm, Heavy Snow, Drought, Heat, Cold/Wind Chill, High Wind, Dense Fog, High Surf and Frost/Freeze are **100% zone-coded** — 20,934 of 48,534 events (43%) and 280 of 522 deaths (54%). A county hurricane ranking would return nothing. | **Major** | Exclusion retained as the default (a zone cannot be attributed to one county), but the bias is restated as a **feature-blocking limitation**, not a footnote. Resolving it requires the NWS Public Zone→County Correlation file; until then, affected categories must be surfaced as unavailable at county grain rather than silently empty. |
+| 12 | `CountyDemographic.Source` was specified as `'ACS5' \| 'Decennial'`. The loaded data uses **Census PEP vintages**, and per-capita is available from **1996**, not 2009. | **Major** | `Source` documented as the four loaded PEP-era tags. Correction #5 above (per-capita undefined 1996–2008) is **superseded** — that gap is closed. |
+| 13 | Puerto Rico has 78 rows in `County` and **zero rows in `CountyDemographic` for every year**, so per-capita is undefined for all of PR. Separately, NOAA codes PR as `STATE_FIPS = 99` (not 72), so its 111 events resolve to nothing. | **Major** | Documented as a known coverage gap. PR municipio estimates exist in the PEP files and should be loaded; NOAA PR rows are quarantined pending a name-based crosswalk. |
+| 14 | `State` contains AS, GU, MP, UM, VI but `County` contains **no counties for any of them** (the Gazetteer source excludes them), while FEMA carries 349 rows for those areas plus MH, FM and PW — codes that are not in `State` at all. | **Major** | Territory scope made explicit rather than accidental. FEMA rows for non-`County` geography are quarantined by design; an FK from designation to `State` is deliberately **not** used for the raw state code. |
+| 15 | `DAMAGE_PROPERTY`/`DAMAGE_CROPS` disposition covered `""` but not a literal `"0"`. There are 324 property and 845 crop rows with a bare `"0"` — a **recorded zero**, the opposite of unrecorded. One malformed value (`"0T"`) also exists. | **Minor** | Parsing rule stated in both directions: `"" → NULL`, `"0" → 0`. Unparseable values are quarantined, not coerced. |
+
+> **Superseded:** correction #4 above (statewide → `FIPS NULL` + `IsStatewide`) is replaced by #9; correction #5 (per-capita undefined before 2009) is replaced by #12.
+
+---
+
 ```mermaid
 classDiagram
     class State {
@@ -91,10 +110,18 @@ classDiagram
         +date IncidentEndDate
     }
     class FemaCountyDesignation {
-        +int DesignationID [PK]
-        +int DisasterNumber [FK]
-        +char5 FIPS [FK, nullable]
-        +boolean IsStatewide
+        +int DisasterNumber [PK, FK]
+        +char5 FIPS [PK, FK]
+        +boolean IhProgramDeclared
+        +boolean IaProgramDeclared
+        +boolean PaProgramDeclared
+        +boolean HmProgramDeclared
+    }
+    class FemaAreaDesignation {
+        +int DisasterNumber [PK, FK]
+        +char2 StateFIPS [PK]
+        +varchar5 PlaceCode [PK]
+        +varchar AreaKind
         +varchar DesignatedArea
         +boolean IhProgramDeclared
         +boolean IaProgramDeclared
@@ -116,11 +143,12 @@ classDiagram
     County "1" --> "0..*" FemaCountyDesignation : designated in (1-to-Many)
     EventType "1" --> "0..*" StormEvent : classifies (1-to-Many)
     StormEpisode "1" --> "1..*" StormEvent : groups (1-to-Many)
-    FemaDisaster "1" --> "1..*" FemaCountyDesignation : designates areas (1-to-Many)
+    FemaDisaster "1" --> "0..*" FemaCountyDesignation : designates counties (1-to-Many)
+    FemaDisaster "1" --> "0..*" FemaAreaDesignation : designates non-county areas (1-to-Many)
     FemaDisaster "0..*" --> "0..*" County : affects via FemaCountyDesignation
 ```
 
-> `AiQueryLog` is a standalone application entity (no FK relationships); it records every natural-language query submitted to the AI Disaster Analyst. `CountyFipsCrosswalk` is an ETL-support entity that maps every historical or variant FIPS code observed in NOAA/FEMA to the current canonical `County.FIPS`.
+> `AiQueryLog` is a standalone application entity (no FK relationships); it records every natural-language query submitted to the AI Disaster Analyst. `CountyFipsCrosswalk` is an ETL-support entity that maps every historical or variant FIPS code observed in NOAA/FEMA to the current canonical `County.FIPS`. `FemaAreaDesignation` holds the FEMA designations that have **no county** — statewide declarations and tribal/reservation areas — so that `FemaCountyDesignation.FIPS` can be `NOT NULL` and act as a true junction between `FemaDisaster` and `County`.
 
 ## Assumptions
 
@@ -129,12 +157,13 @@ classDiagram
 | **State** | Represents a U.S. state or territory, identified by its two-letter postal code. We assume each state belongs to exactly one Census region, used for regional queries such as "the Midwest." | Must be an entity because `StateName` and `CensusRegion` depend on `StateCode`, not on the county's FIPS. Storing them on `County` would create a transitive dependency (FIPS → StateCode → StateName) and duplicate state facts across ~3,100 county rows. |
 | **County** | Represents a U.S. county or county-equivalent (parish, borough, independent city), identified by its **current canonical** 5-digit FIPS. FIPS is the canonical join key across all three sources; names are never used for joins. We assume the `County` dimension is the **union of all counties referenced by any source across the full time range**, seeded from Census and reconciled through `CountyFipsCrosswalk`, so a county that was renamed or recoded over time resolves to exactly one canonical row. | Must be an entity because it is the central geographic anchor: storm events, FEMA designations, and demographics all reference counties, so county facts must be stored exactly once. |
 | **CountyFipsCrosswalk** | Represents the mapping from any raw FIPS code seen in NOAA or FEMA (including retired or renamed codes) to the current canonical `County.FIPS`. We assume a small, curated set of known code changes (e.g., Shannon County SD `46113` → Oglala Lakota `46102` in 2015; Miami-Dade `12025` → `12086`; Connecticut's shift from counties to planning regions; Virginia independent cities). CountyFipsCrosswalk holds only the exceptions — codes that changed. Every code not in the crosswalk resolves to itself (identity). ETL resolves raw → canonical **before** validating against `County`; only genuinely unmappable codes are quarantined. | Must be an entity because FIPS is a **slowly-changing dimension**: the same physical county can carry different codes across the 1996–present range. A static zero-pad-and-validate would silently quarantine legitimate historical events. The mapping is a fact about a code, not about any event, so it lives in its own relation. |
-| **CountyDemographic** | Represents a county's population for a given vintage and source (e.g., ACS 5-year 2023 estimate `B01003_001E`, or a decennial census year). We assume one population value per (county, vintage, source), and that per-capita metrics use the closest available vintage to the event year. **Per-capita is only defined for years with coverage: ACS 5-year begins ~2009, so 1996–2008 events require decennial supplementation or are excluded from per-capita.** | Must be an entity rather than a `Population` attribute on `County` because population changes across vintages. A single county has many historical population records; storing one value on County would lose history or violate 1NF. |
+| **CountyDemographic** | Represents a county's population for a given year and source vintage. We assume one population value per (county, year, source). Each Census PEP vintage restates its whole back-series, so **vintages own non-overlapping year ranges** and are never blended: `CO-99-10` (1996–1999), `PEP-V2010` (2000–2009), `PEP-V2020` (2010–2019), `PEP-V2025` (2020–2025) — 94,270 rows, contiguous 1996→2025, zero `(FIPS, year)` collisions. **Per-capita is therefore defined for the full NOAA range from 1996**, superseding the earlier ACS-based limitation. Two gaps remain: Puerto Rico has no population rows in any year, and the 1999→2000 boundary carries a real +2.9% national discontinuity because `CO-99-10` is the *postcensal* 1990s series (the intercensal revision would reduce it). | Must be an entity rather than a `Population` attribute on `County` because population changes across vintages. A single county has many historical population records; storing one value on County would lose history or violate 1NF. |
 | **EventType** | Represents NOAA's event classification. We assume the ~48 standardized NOAA labels (post-1996) each map to one analytical category (e.g., "Flash Flood," "Coastal Flood," "Flood" → "Flood") to support cross-type comparisons. | Must be an entity because the label→category mapping is a fact about the event type, not the individual event. Storing `NormalizedCategory` per event would duplicate the mapping millions of times and risk update anomalies. |
 | **StormEpisode** | Represents an NWS storm episode — a single weather system producing multiple events (NOAA `EPISODE_ID`). Scope is 1996–present; we assume episode IDs are usually but not always populated, so the link from event to episode is optional. | Must be an entity because `EPISODE_NARRATIVE` depends on `EPISODE_ID`, not `EVENT_ID`. Keeping it on `StormEvent` would be a transitive dependency and duplicate long narrative text across every event in the episode. |
 | **StormEvent** | Represents a single NOAA storm event record. Damage strings (`"10.00K"`, `"2.5M"`, `""`) are parsed in ETL to integer USD, with `""`→`NULL` (unknown), never `0`. Only `CZ_TYPE='C'` events receive a county FIPS; `CZ_TYPE='Z'` (forecast-zone) events are retained with `FIPS = NULL` and the original type in `SourceCZType`, and are excluded from county-level aggregation because a zone spans multiple counties and cannot be attributed to one without distorting totals. This exclusion introduces a known coverage bias (some marine/winter/heat event types are disproportionately zone-coded), which is disclosed in analytics. | Must be an entity because it is the core fact of the platform: one row per observed event, with its own identity (`EVENT_ID`), lifecycle dates, and measures. |
 | **FemaDisaster** | Represents one federally declared disaster (unique `disasterNumber`). Disaster-level facts (type DR/EM/FM, incident type, title, dates) are identical across every county row of the raw file. FEMA declarations span 1953–present; cross-source "declaration trigger" analysis may restrict FEMA to 1996+ to match NOAA's window. | Must be an entity because the raw OpenFEMA dataset is denormalized: one disaster repeats its title, type, and dates across every designated county. Extracting disaster-level facts stores them once and removes partial dependencies. |
-| **FemaCountyDesignation** | Represents the designation of one area under one disaster, including which assistance programs (IH/IA/PA/HM) were activated *for that area*. Program flags vary by area within a disaster. **Statewide/special designations (raw county code `000`) are stored with `FIPS = NULL` and `IsStatewide = true`, not mapped to a pseudo-county**, so they never contaminate county-level rankings or the demographics join. | Modeled as a junction entity resolving the many-to-many between `FemaDisaster` and `County`. It carries its own attributes (program flags, area text), so it cannot collapse into either parent. |
+| **FemaCountyDesignation** | Represents the designation of **one county** under one disaster, with the assistance programs (IH/IA/PA/HM) activated for it. Grain is one row per (disaster, county); `FIPS` is `NOT NULL`. FEMA's raw file is *sub-county* — 1,627 rows across 204 disasters name townships, plantations and cities inside a county (disaster 4522 lists 111 separate areas inside Aroostook County, ME) — so the loader **collapses sub-county rows to their county and ORs the program flags**. This reduces 68,490 raw county-level rows to 67,649. **Known loss:** 48 (disaster, county) pairs have conflicting flags between their sub-areas, so a county where only one township received IA reads as "IA declared." Accepted because every downstream feature (rankings, per-capita, assistance analysis) operates at county grain; the sub-county detail remains recoverable from the raw landing table. | Modeled as a junction entity resolving the many-to-many between `FemaDisaster` and `County`. It carries its own attributes (program flags), so it cannot collapse into either parent. |
+| **FemaAreaDesignation** | Represents a designation that has **no county** — either a genuine statewide declaration (`fipsCountyCode = '000' AND placeCode = '0'`, 464 rows) or a tribal/reservation area (`fipsCountyCode = '000'` with a real place code, 1,134 rows across 358 distinct areas). `AreaKind` names which. `StateFIPS` is stored as the **raw 2-digit code with no FK to `State`**, because FEMA carries MH, FM and PW (Marshall Islands, Micronesia, Palau) which have no `State` row; it cannot be derived from `FIPS` here because there is none. | Must be a separate entity because these rows have no county and therefore cannot participate in the `FemaDisaster`↔`County` junction. Holding them in the same relation would force `FIPS` to be nullable, which in turn puts NULLs in the natural key and makes the county grain unenforceable. Splitting them is what lets `FemaCountyDesignation` have a clean composite PK. |
 | **AiQueryLog** | Represents one natural-language question to the AI Disaster Analyst, with generated SQL, execution status (`ok` / `blocked` / `error`), and latency. We assume anonymous usage (no user accounts in MVP). | Must be an entity because each query is an independent application fact with its own lifecycle and identity, required for observability, guardrail auditing, and NL→SQL evaluation. |
 
 > **Derived data note.** Analytical aggregates (county-year damage totals, per-capita metrics, rankings) are intentionally **excluded** from the conceptual model, mirroring the removal of derived attributes for 3NF: they are computable from `StormEvent`, `FemaCountyDesignation`, and `CountyDemographic`. In implementation they are materialized as summary tables rebuilt by the ETL job — a deliberate, documented denormalization for read performance, not part of the normalized core.
@@ -149,9 +178,10 @@ classDiagram
 | County is location of StormEvent | 1 to many (0..*) | A county can experience many county-coded events; each `CZ_TYPE='C'` event maps to exactly one county. Zone-coded events carry `NULL` FIPS and are not attributed to any county. |
 | EventType classifies StormEvent | 1 to many (0..*) | Each event has exactly one NOAA event type; each type classifies many events. |
 | StormEpisode groups StormEvent | 1 to many (0..*) | An episode produces one or more events; an event may optionally belong to one episode. |
-| FemaDisaster designates FemaCountyDesignation | 1 to many (1..*) | A declared disaster designates at least one area; each designation belongs to exactly one disaster. |
-| County designated in FemaCountyDesignation | 1 to many (0..*) | A county may be designated under many disasters; each *county-level* designation references exactly one county. Statewide designations carry `NULL` FIPS. |
-| FemaDisaster affects County | many to many | Implemented through the associative entity `FemaCountyDesignation`. The junction carries per-area program flags (IH/IA/PA/HM). |
+| FemaDisaster designates FemaCountyDesignation | 1 to many (0..*) | A disaster designates zero or more counties (zero when it is statewide- or tribal-only); each designation belongs to exactly one disaster. |
+| FemaDisaster designates FemaAreaDesignation | 1 to many (0..*) | A disaster designates zero or more non-county areas (statewide or tribal); each belongs to exactly one disaster. Every disaster has at least one designation across the two relations combined. |
+| County designated in FemaCountyDesignation | 1 to many (0..*) | A county may be designated under many disasters; each designation references exactly one county. `FIPS` is `NOT NULL` — designations with no county live in `FemaAreaDesignation`. |
+| FemaDisaster affects County | many to many | Implemented through the associative entity `FemaCountyDesignation`, whose composite PK `(DisasterNumber, FIPS)` *is* the junction. It carries per-county program flags (IH/IA/PA/HM). |
 | AiQueryLog | — | Standalone application entity; no relationships in the MVP (anonymous querying). |
 
 ## Normalization
@@ -237,13 +267,25 @@ Extracting these disaster-level facts (which would be partial dependencies under
 ### FemaCountyDesignation
 
 ```text
-DesignationID → DisasterNumber, FIPS, IsStatewide, DesignatedArea,
-                IhProgramDeclared, IaProgramDeclared,
-                PaProgramDeclared, HmProgramDeclared
-DisasterNumber, DesignatedArea → (all program flags, FIPS, IsStatewide)
+DisasterNumber, FIPS → IhProgramDeclared, IaProgramDeclared,
+                       PaProgramDeclared, HmProgramDeclared
 ```
 
-`DesignationID` is a surrogate key; the natural key `(DisasterNumber, DesignatedArea)` is enforced with a UNIQUE constraint. `DesignatedArea` is always populated (unlike `FIPS`, which is NULL for statewide rows), so it — not `FIPS` — anchors the natural key, avoiding NULLs in the uniqueness constraint. The program flags describe the specific disaster–area pair, depending on the full natural key. In 3NF.
+The composite key `(DisasterNumber, FIPS)` is the primary key — **no surrogate**. The program flags describe the specific disaster–county pair and depend on the whole key: neither the disaster alone nor the county alone determines them. In 3NF.
+
+> **Why no surrogate `DesignationID`.** A surrogate would guarantee only *row* uniqueness, leaving *semantic* uniqueness unenforced — a dedup bug could store Aroostook County twice under disaster 4522 and silently inflate every "counties designated" count. Making the natural key the PK is how the stated grain ("one row per disaster per county") becomes a constraint the database enforces rather than a sentence in a document. It also gives the loader a conflict target for idempotent upsert (`ON CONFLICT (DisasterNumber, FIPS) DO UPDATE`).
+>
+> **Why the earlier `(DisasterNumber, DesignatedArea)` key was wrong.** It assumed `DesignatedArea` identifies an area within a disaster. It does not — 21 groups violate it, because township names repeat across counties. `DesignatedArea` is also long free text; keeping it out of the key means a cosmetic FEMA restatement updates a row instead of inserting a phantom one.
+
+### FemaAreaDesignation
+
+```text
+DisasterNumber, StateFIPS, PlaceCode → AreaKind, DesignatedArea,
+                                       IhProgramDeclared, IaProgramDeclared,
+                                       PaProgramDeclared, HmProgramDeclared
+```
+
+`PlaceCode` is unique only within a state, so `StateFIPS` is part of the key rather than redundant. All three components are `NOT NULL` in the source, so the key contains no NULLs. Verified: zero violations across all 70,088 raw rows. In 3NF.
 
 ### AiQueryLog
 
@@ -284,9 +326,11 @@ CountyFipsCrosswalk(
 
 CountyDemographic(
     FIPS: CHAR(5) [PK, FK to County.FIPS],
-    VintageYear: INT [PK],
-    Source: VARCHAR(10) [PK],          -- 'ACS5' | 'Decennial'
-    Population: INT
+    VintageYear: SMALLINT [PK],
+    Source: VARCHAR(12) [PK],          -- 'CO-99-10' | 'PEP-V2010' | 'PEP-V2020' | 'PEP-V2025'
+    Population: INT NOT NULL
+    -- Vintages own non-overlapping year ranges: 1996-1999 / 2000-2009 / 2010-2019 / 2020-2025.
+    -- Never let two sources write the same (FIPS, VintageYear).
 )
 
 EventType(
@@ -334,17 +378,32 @@ FemaDisaster(
     IncidentEndDate: DATE
 )
 
+-- Grain: one row per disaster per county. FIPS is NOT NULL, so the PK has no NULLs
+-- and the grain is enforced, not merely documented.
 FemaCountyDesignation(
-    DesignationID: INT [PK],
-    DisasterNumber: INT [FK to FemaDisaster.DisasterNumber],
-    FIPS: CHAR(5) [FK to County.FIPS, NULLABLE],   -- NULL when IsStatewide = true
-    IsStatewide: BOOLEAN,
-    DesignatedArea: VARCHAR(120),
-    IhProgramDeclared: BOOLEAN,
-    IaProgramDeclared: BOOLEAN,
-    PaProgramDeclared: BOOLEAN,
-    HmProgramDeclared: BOOLEAN,
-    UNIQUE(DisasterNumber, DesignatedArea)
+    DisasterNumber: INT     NOT NULL [FK to FemaDisaster.DisasterNumber],
+    FIPS: CHAR(5)           NOT NULL [FK to County.FIPS],
+    IhProgramDeclared: BOOLEAN NOT NULL,
+    IaProgramDeclared: BOOLEAN NOT NULL,
+    PaProgramDeclared: BOOLEAN NOT NULL,
+    HmProgramDeclared: BOOLEAN NOT NULL,
+    PRIMARY KEY (DisasterNumber, FIPS)
+)
+
+-- Designations with no county: statewide declarations and tribal/reservation areas.
+-- StateFIPS is the RAW 2-digit code with no FK -- FEMA carries MH/FM/PW, which have
+-- no State row. PlaceCode is unique only within a state, hence both are in the key.
+FemaAreaDesignation(
+    DisasterNumber: INT      NOT NULL [FK to FemaDisaster.DisasterNumber],
+    StateFIPS: CHAR(2)       NOT NULL,
+    PlaceCode: VARCHAR(5)    NOT NULL,          -- variable length 1-5; never NULL/empty
+    AreaKind: VARCHAR(10)    NOT NULL,          -- 'statewide' | 'tribal'
+    DesignatedArea: VARCHAR(120) NOT NULL,
+    IhProgramDeclared: BOOLEAN NOT NULL,
+    IaProgramDeclared: BOOLEAN NOT NULL,
+    PaProgramDeclared: BOOLEAN NOT NULL,
+    HmProgramDeclared: BOOLEAN NOT NULL,
+    PRIMARY KEY (DisasterNumber, StateFIPS, PlaceCode)
 )
 
 AiQueryLog(
@@ -370,12 +429,12 @@ Bulk yearly files; scoped to **1996–present** (48 standardized event types, po
 | `EVENT_ID` | Keep — natural PK | `StormEvent.EventID` |
 | `EPISODE_ID`, `EPISODE_NARRATIVE` | Keep — narrative moved to episode level (3NF); `EpisodeID` FK is nullable for events lacking one | `StormEpisode` |
 | `STATE`, `STATE_FIPS` | Used in ETL to build/resolve FIPS, then dropped (recoverable via County→State) | `County.FIPS` join |
-| `CZ_TYPE`, `CZ_FIPS`, `CZ_NAME` | When `CZ_TYPE='C'`: FIPS = `STATE_FIPS` + zero-padded `CZ_FIPS`, then resolved through `CountyFipsCrosswalk` to canonical. When `CZ_TYPE='Z'`: `FIPS` left **NULL** (a zone spans multiple counties and cannot be attributed to one); `SourceCZType` records the original type. | `StormEvent.FIPS`, `StormEvent.SourceCZType` |
+| `CZ_TYPE`, `CZ_FIPS`, `CZ_NAME` | When `CZ_TYPE='C'`: FIPS = `LPAD(STATE_FIPS,2)` + `LPAD(CZ_FIPS,3)` (**always `LPAD` — `STATE_FIPS` is an INT, so states `01`–`09` lose their leading zero otherwise; 3,138 of the 1996 county rows depend on this**), then resolved through `CountyFipsCrosswalk` to canonical. **Then a code↔name agreement check:** if `CZ_NAME` does not match `County.CountyName` for the resolved FIPS, quarantine as `NAME_CODE_MISMATCH` rather than load — `CZ_TYPE` is not fully trustworthy, and a zone number can collide with a real county FIPS and resolve to the wrong county silently. When `CZ_TYPE='Z'`: `FIPS` left **NULL** (a zone spans multiple counties and cannot be attributed to one); `SourceCZType` records the original type. | `StormEvent.FIPS`, `StormEvent.SourceCZType` |
 | `EVENT_TYPE` | Keep — normalized to lookup | `EventType` |
 | `BEGIN_DATE_TIME`, `END_DATE_TIME`, `CZ_TIMEZONE` | Keep — parsed to UTC datetimes | `StormEvent.BeginDateTime/EndDateTime` |
 | `BEGIN_YEARMONTH/DAY/TIME`, `END_*`, `YEAR`, `MONTH_NAME` | Drop — derivable from datetimes | — |
 | `INJURIES_DIRECT/INDIRECT`, `DEATHS_DIRECT/INDIRECT` | Keep (0 is a real recorded value; `NOT NULL`) | casualty columns |
-| `DAMAGE_PROPERTY`, `DAMAGE_CROPS` | Keep — strings (`"10.00K"`, `"2.5M"`, `""`) parsed to integer USD; **`""`→`NULL`, kept distinct from `0`** | `PropertyDamageUSD`, `CropDamageUSD` (nullable) |
+| `DAMAGE_PROPERTY`, `DAMAGE_CROPS` | Keep — strings (`"10.00K"`, `"2.5M"`, `"0"`, `""`) parsed to integer USD. **`"" → NULL`** (not recorded) and **`"0" → 0`** (recorded zero) — the rule runs in both directions; 324 property and 845 crop rows carry a bare `"0"`. Suffixes `K`/`M`/`B` → ×10³/10⁶/10⁹. Unparseable values (e.g. the one observed `"0T"`) are **quarantined, never coerced**. | `PropertyDamageUSD`, `CropDamageUSD` (nullable) |
 | `MAGNITUDE`, `MAGNITUDE_TYPE`, `TOR_F_SCALE`, `FLOOD_CAUSE`, `CATEGORY` | Keep magnitude/scale/cause; drop `CATEGORY` (sparse) | event detail columns |
 | `TOR_LENGTH/WIDTH`, `TOR_OTHER_*` | Drop for MVP | — |
 | `SOURCE`, `WFO`, `DATA_SOURCE` | Drop — reporting metadata | — |
@@ -391,23 +450,34 @@ One row = one disaster × one designated area. Declarations 1953–present; type
 | :-- | :-- | :-- |
 | `disasterNumber` | Keep — disaster PK | `FemaDisaster.DisasterNumber` |
 | `declarationType`, `incidentType`, `declarationTitle`, `declarationDate`, `fyDeclared`, `incidentBeginDate`, `incidentEndDate` | Keep — disaster-level (deduplicated across area rows) | `FemaDisaster` |
-| `fipsStateCode`, `fipsCountyCode` | County code `≠ 000`: zero-pad + concatenate → resolve via `CountyFipsCrosswalk` → canonical FIPS, `IsStatewide=false`. County code `= 000`: `FIPS=NULL`, `IsStatewide=true`. | `FemaCountyDesignation.FIPS`, `IsStatewide` |
-| `designatedArea`, `placeCode` | Keep area text (natural key); drop `placeCode` after dedup | `DesignatedArea` |
-| `ihProgramDeclared`, `iaProgramDeclared`, `paProgramDeclared`, `hmProgramDeclared` | Keep — vary per designated area | program flag columns |
-| `femaDeclarationString`, `state` | Drop — derivable | — |
+| `fipsStateCode`, `fipsCountyCode` | County code `≠ 000`: zero-pad + concatenate → resolve via `CountyFipsCrosswalk` → canonical FIPS → **`FemaCountyDesignation`**. County code `= 000`: → **`FemaAreaDesignation`**, with `AreaKind = 'statewide'` when `placeCode = '0'` and `'tribal'` otherwise. Codes resolving to no `County` row (349 rows: VI, GU, AS, MP, MH, FM, PW) are **quarantined**, not force-matched. | `FemaCountyDesignation.FIPS` / `FemaAreaDesignation.StateFIPS` |
+| `designatedArea`, `placeCode` | **Both kept, but only on `FemaAreaDesignation`.** For county-level rows `placeCode` is a `99`+county sentinel meaning "the entire county" and is 97.6% redundant (66,863 of 68,490 rows), so neither column reaches `FemaCountyDesignation`. Sub-county rows (1,627 across 204 disasters) are collapsed to their county with program flags OR'd; the area text survives only in the raw landing table. | `FemaAreaDesignation.DesignatedArea`, `PlaceCode` |
+| `ihProgramDeclared`, `iaProgramDeclared`, `paProgramDeclared`, `hmProgramDeclared` | Keep. Verified constant within (disaster, area), so the collapse to county grain is a well-defined OR — with the documented 48-pair loss noted in Assumptions. | program flag columns |
+| `femaDeclarationString` | Drop — derivable | — |
+| `state` | **Kept as `StateFIPS` on `FemaAreaDesignation` only.** For county rows it is derivable from `FIPS`; for statewide/tribal rows there is no `FIPS`, so dropping it would lose which state the declaration applies to. | `FemaAreaDesignation.StateFIPS` |
 | `declarationRequestNumber`, `disasterCloseoutDate`, `lastIAFilingDate`, `tribalRequest`, `region`, `id`, `hash`, `lastRefresh` | Drop for MVP | — |
 
-### A.3 Census — ACS 5-Year (`api.census.gov/data/{vintage}/acs/acs5`) + Decennial for pre-2009
+### A.3 Census — Population Estimates Program (PEP) county files
 
-Query: `get=NAME,B01003_001E&for=county:*`. One row = one county per vintage. Decennial (2000, 2010) supplements the 1996–2008 gap where ACS 5-year is unavailable.
+ACS 5-Year was **not** used: it begins ~2009, which would leave 1996–2008 without per-capita. The PEP county time-series files cover the full NOAA range. Each vintage restates its entire back-series, so vintages are assigned **non-overlapping** year ranges and never blended. `County`/`State` are seeded separately from the Census Gazetteer and ANSI files, not from these.
+
+| Vintage file | Owns years | `Source` tag | Rows |
+| :-- | :-- | :-- | :-- |
+| `CO-99-10.txt` (whitespace-delimited; population = sum of 8 race × Hispanic-origin columns) | 1996–1999 | `CO-99-10` | 12,556 |
+| `co-est00int-tot.csv` | 2000–2009 | `PEP-V2010` | 31,420 |
+| `co-est2020-alldata.csv` (`SUMLEV = 50`) | 2010–2019 | `PEP-V2020` | 31,430 |
+| `co-est2025-alldata.csv` (`SUMLEV = 50`) | 2020–2025 | `PEP-V2025` | 18,864 |
 
 | Raw field | Disposition | Target |
 | :-- | :-- | :-- |
-| `state` + `county` (2-digit + 3-digit) | Concatenated → 5-digit FIPS (canonical; seeds `County`) | `CountyDemographic.FIPS` |
-| `B01003_001E` (Total Population) | Keep | `CountyDemographic.Population` |
-| `NAME` ("Travis County, Texas") | Used once to seed `County.CountyName` / validate FIPS, then dropped | `County.CountyName` |
-| vintage (from request URL) | Keep | `CountyDemographic.VintageYear` |
-| source (ACS5 / Decennial) | Keep — discriminates overlapping vintages | `CountyDemographic.Source` |
+| `STATE` + `COUNTY` (2-digit + 3-digit) | `LPAD` + concatenate → 5-digit FIPS, then **resolved through `CountyFipsCrosswalk`** for pre-change vintages | `CountyDemographic.FIPS` |
+| `POPESTIMATE{year}` (one column per year) | Unpivoted to one row per (county, year) | `CountyDemographic.Population` |
+| year (from the unpivoted column) | Keep | `CountyDemographic.VintageYear` |
+| vintage (from the file) | Keep — discriminates the era that owns the year | `CountyDemographic.Source` |
+
+**Merge collapse.** Pre-change vintages contain both halves of a later merge (e.g. 1996 has `51005` Alleghany *and* `51560` Clifton Forge). Because the grain is unique per (county, year), the loader must `GROUP BY canonical_fips, year` and **`SUM(population)`** — verified: 12,200 + 4,407 = 16,607 for `51005`/1996. Events are never summed this way; they are keyed by `EventID` and simply coexist under the resolved county.
+
+**Known gaps.** (1) Puerto Rico has no rows in any year — per-capita is undefined for all 78 municipios. (2) `CO-99-10` is the *postcensal* 1990s series, so the 1999→2000 boundary carries a genuine +2.9% national discontinuity (~9.5M); the Census intercensal 1990s revision would reduce it. Both must be disclosed wherever a per-capita or trend result crosses those boundaries.
 
 **Cross-source join strategy:** all three sources meet on the **canonical** 5-digit county FIPS — never on names. `County` and `State` are seeded from Census (most complete current authority) as the canonical set; every NOAA/FEMA raw code is resolved through `CountyFipsCrosswalk` **before** validation, so historical/renamed codes map to their canonical county instead of failing. Only codes with no canonical mapping are quarantined to an ETL reject table for review — reducing false quarantines to genuinely unknown geography rather than legitimate historical events.
 ```
