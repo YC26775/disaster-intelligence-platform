@@ -17,9 +17,11 @@ set -euo pipefail
 CONTAINER="${CONTAINER:-dip-pg}"
 DB="${DB:-disaster}"
 DBUSER="${DBUSER:-postgres}"
-DATA_DIR="${DATA_DIR:-$HOME/Documents/projects/disaster-intelligence-platform_datasets}"
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# Repo-relative by default, so a fresh clone works with no configuration.
+# Override with DATA_DIR=... if the files live elsewhere.
+DATA_DIR="${DATA_DIR:-$REPO_ROOT/datasets}"
 CENSUS="$DATA_DIR/Census/relations"
 
 # PGCLIENTENCODING is pinned so the result does not depend on the caller's
@@ -28,7 +30,10 @@ CENSUS="$DATA_DIR/Census/relations"
 # different answer in an interactive Terminal than in a CI runner.
 PSQL="docker exec -i -e PGCLIENTENCODING=UTF8 $CONTAINER psql -U $DBUSER -d $DB -v ON_ERROR_STOP=1 -q"
 psql_f()  { $PSQL -f - < "$1"; }
-psql_c()  { $PSQL -c "$1"; }
+# `< /dev/null` is load-bearing: $PSQL runs `docker exec -i`, which reads
+# stdin. Called inside a `while read` loop it would otherwise swallow the
+# remaining input -- which silently loaded only the FIRST NOAA year.
+psql_c()  { $PSQL -c "$1" < /dev/null; }
 copy_in() { $PSQL -c "\copy $1"; }
 step()    { echo; echo ">>> $*"; }
 
@@ -81,6 +86,7 @@ step "Migrations"
 psql_f "$SCRIPT_DIR/migrations/000_schemas.sql"
 psql_f "$SCRIPT_DIR/migrations/001_dimensions.sql"
 psql_f "$SCRIPT_DIR/migrations/002_facts_fema.sql"
+psql_f "$SCRIPT_DIR/migrations/003_facts_noaa.sql"
 
 # --- census: stage ----------------------------------------------------
 step "Staging Census sources"
@@ -140,12 +146,66 @@ else
   step "SKIPPING FEMA -- no source CSV and no raw.fema_declarations table"
 fi
 
+# --- noaa -------------------------------------------------------------
+# NOAA ships ONE FILE PER YEAR and reissues corrected files for past
+# years, so each year is DELETEd before being COPYed back in -- a blind
+# append would double-count on every backfill.
+psql_f "$SCRIPT_DIR/load/noaa_00_raw.sql"
+
+# One file per year, either .csv or .csv.gz. NOAA also REISSUES a year with
+# a later cYYYYMMDD stamp; when several files exist for the same year we
+# keep only the newest, which sorts last because the stamp is the tail of
+# the name. awk (not a bash 4 associative array) so this runs on the bash
+# 3.2 that ships with macOS.
+# `find`, not `ls`: a non-matching .csv.gz glob makes ls exit non-zero,
+# which under `set -e` + `pipefail` kills this script SILENTLY at the
+# assignment. find returns 0 when nothing matches.
+noaa_files=$(
+  find "$DATA_DIR/NOAA" -maxdepth 1 -type f \
+       \( -name 'StormEvents_details-ftp_v1.0_d*.csv' \
+       -o -name 'StormEvents_details-ftp_v1.0_d*.csv.gz' \) 2>/dev/null \
+  | sort \
+  | awk 'match($0, /_d[0-9][0-9][0-9][0-9]_/) { newest[substr($0, RSTART+2, 4)] = $0 }
+         END { for (y in newest) print newest[y] }' \
+  | sort
+)
+
+if [ -n "$noaa_files" ]; then
+  n_years=$(printf '%s\n' "$noaa_files" | wc -l | tr -d ' ')
+  step "Mirroring $n_years NOAA year file(s) into raw"
+  printf '%s\n' "$noaa_files" | while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    yr=$(basename "$f" | sed -E 's/.*_d([0-9]{4})_.*/\1/')
+    # Replace the year rather than appending: a reissued file must not
+    # double-count, and event_id carries a unique index that would fail.
+    psql_c "DELETE FROM raw.storm_events WHERE year = $yr;"
+    case "$f" in
+      *.gz) gunzip -c "$f" ;;
+      *)    cat "$f" ;;
+    esac | copy_in "raw.storm_events FROM STDIN WITH (FORMAT csv, HEADER)"
+    printf '    %s  %s\n' "$yr" "$(basename "$f")"
+  done
+fi
+
+if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
+     "SELECT count(*) > 0 FROM raw.storm_events" | grep -q t; then
+  step "Loading NOAA facts"
+  psql_f "$SCRIPT_DIR/seeds/003_event_type.sql"
+  psql_f "$SCRIPT_DIR/load/noaa_01_facts.sql"
+else
+  step "SKIPPING NOAA -- no year files and raw.storm_events is empty"
+fi
+
 # --- verify -----------------------------------------------------------
 step "Verifying"
 docker exec -i "$CONTAINER" psql -U "$DBUSER" -d "$DB" -f - < "$SCRIPT_DIR/verify/census.sql"
 if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
-     "SELECT to_regclass('public.femadisaster') IS NOT NULL" | grep -q t; then
+     "SELECT count(*) > 0 FROM femadisaster" | grep -q t; then
   docker exec -i "$CONTAINER" psql -U "$DBUSER" -d "$DB" -f - < "$SCRIPT_DIR/verify/fema.sql"
+fi
+if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
+     "SELECT count(*) > 0 FROM storm_event" | grep -q t; then
+  docker exec -i "$CONTAINER" psql -U "$DBUSER" -d "$DB" -f - < "$SCRIPT_DIR/verify/noaa.sql"
 fi
 
 echo; echo "Done. Every 'result' column above must read PASS."

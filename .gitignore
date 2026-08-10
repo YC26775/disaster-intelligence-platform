@@ -28,10 +28,10 @@ datasets/processed/
 dist/
 build/
 
-# Raw source data — large and freely re-downloadable (see db/README.md).
-# Scoped to data directories on purpose: small curated reference files
-# elsewhere in the repo SHOULD be committed.
+# Raw source data — ~1.5 GB, freely re-downloadable (see db/README.md).
+# The whole directory is ignored: a stray `git add .` would otherwise try
+# to push 80 MB NOAA files, and GitHub hard-rejects anything over 100 MB.
+# scripts/download_datasets.sh is intended to recreate it from scratch.
+/datasets/*
+!/datasets/README.md
 disaster-intelligence-platform_datasets/
-db/data/
-datasets/**/*.csv
-datasets/**/*.txt

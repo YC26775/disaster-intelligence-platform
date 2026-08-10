@@ -5,8 +5,9 @@ directory. Nothing here is hand-edited state.
 
 ## Quickstart (from nothing)
 
-**Prerequisites:** Docker Desktop, `bash`, and ~55 MB of source files (see
-[Source files](#source-files) — they are not in git).
+**Prerequisites:** Docker Desktop, `bash`, and ~1.5 GB of source files (see
+[Source files](#source-files) — they are not in git). A full rebuild takes roughly
+10 minutes, almost all of it COPYing the 31 NOAA year files; the transforms are ~50s.
 
 ```bash
 # 1. start Postgres (creates the `disaster` database on first run)
@@ -66,25 +67,29 @@ db/
     000_schemas.sql           raw + etl schemas
     001_dimensions.sql        state, county, countyfipscrosswalk, countydemographic
     002_facts_fema.sql        femadisaster, femacountydesignation, femaareadesignation, etl.reject_rows
+    003_facts_noaa.sql        event_type, storm_episode, storm_event, etl.county_name_keys()
   seeds/        curated rows that have no source file (hand-researched, few, stable)
     001_county_historical.sql       12 retired split/regroup county codes
     002_countyfipscrosswalk.sql      5 rename/merge code changes
+    003_event_type.sql              NOAA label -> analytical category
   load/         source file -> table transforms, prefixed by dataset
     census_00_staging.sql .. census_04_cleanup.sql
     fema_00_raw.sql           raw landing table (mirror of the CSV)
     fema_01_facts.sql         raw -> curated facts
+    noaa_00_raw.sql           raw landing table (one file per year)
+    noaa_01_facts.sql         raw -> curated facts, 4-tier county resolution
   verify/       acceptance tests — every `result` column must read PASS
-    census.sql, fema.sql
+    census.sql, fema.sql, noaa.sql
   rebuild.sh    orchestrates all of the above in FK-safe order
 ```
 
-Naming: `<dataset>_<NN>_<step>.sql`. NOAA lands as `noaa_00_raw.sql` / `noaa_01_facts.sql`.
+Naming: `<dataset>_<NN>_<step>.sql`.
 
 ## Schemas
 
 | Schema | Contents | Rule |
 | :-- | :-- | :-- |
-| `raw` | `raw.fema_declarations`, later `raw.storm_events` | Immutable mirror of the source file. Never edited, never fixed in place. Stands in for the S3 raw lake. |
+| `raw` | `raw.fema_declarations`, `raw.storm_events` | Immutable mirror of the source file. Never edited, never fixed in place. Stands in for the S3 raw lake. |
 | `etl` | `etl.reject_rows`, later watermarks/batch history | Operational plumbing. Derived and rebuildable, but never analytical — no API or AI query reads from it. |
 | `public` | dimensions, curated facts, rollups, views | All derived. Any table here can be dropped and rebuilt from `raw` + this directory. |
 
@@ -133,12 +138,17 @@ Expected row counts on success:
 | `county` | 3,234 | | `femadisaster` | 5,214 |
 | `countyfipscrosswalk` | 5 | | `femacountydesignation` | 67,304 |
 | `countydemographic` | 94,270 | | `femaareadesignation` | 1,598 |
-| `staging_*` | 0 | | `etl.reject_rows` | 349 |
+| `staging_*` | 0 | | `etl.reject_rows` (FEMA) | 349 |
+| `raw.storm_events` (1996–2026) | 1,803,985 | | `storm_event` | 1,797,445 |
+| `storm_episode` | 397,177 | | `etl.reject_rows` (NOAA) | 6,590 |
+| `event_type` | 66 | | | |
 
 ## Source files
 
-Not in git — they are large (~55 MB) and freely re-downloadable. Place them under
-`$DATA_DIR` (default `~/Documents/projects/disaster-intelligence-platform_datasets`), or set `DATA_DIR`.
+Not in git — ~1.5 GB, freely re-downloadable. They live in `datasets/` at the repo root
+(`$DATA_DIR`, repo-relative by default so a fresh clone needs no configuration).
+See [`../datasets/README.md`](../datasets/README.md) for the expected tree and notes for a
+download script.
 
 | File | Path under `$DATA_DIR` | Source |
 | :-- | :-- | :-- |

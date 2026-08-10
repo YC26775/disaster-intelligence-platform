@@ -33,7 +33,15 @@ The revision above was reasoned from the source documentation. The corrections b
 | 14 | `State` contains AS, GU, MP, UM, VI but `County` contains **no counties for any of them** (the Gazetteer source excludes them), while FEMA carries 349 rows for those areas plus MH, FM and PW — codes that are not in `State` at all. | **Major** | Territory scope made explicit rather than accidental. FEMA rows for non-`County` geography are quarantined by design; an FK from designation to `State` is deliberately **not** used for the raw state code. |
 | 15 | `DAMAGE_PROPERTY`/`DAMAGE_CROPS` disposition covered `""` but not a literal `"0"`. There are 324 property and 845 crop rows with a bare `"0"` — a **recorded zero**, the opposite of unrecorded. One malformed value (`"0T"`) also exists. | **Minor** | Parsing rule stated in both directions: `"" → NULL`, `"0" → 0`. Unparseable values are quarantined, not coerced. |
 
-> **Superseded:** correction #4 above (statewide → `FIPS NULL` + `IsStatewide`) is replaced by #9; correction #5 (per-capita undefined before 2009) is replaced by #12.
+| 16 | Correction #10 said "quarantine on name mismatch." Implemented that way it **throws away real events for a coding defect**: all 54 affected Oklahoma 1996 rows carry a clean, unambiguous county name, and every one of the 77 Oklahoma names matches exactly one Oklahoma county. | **Major** | Mismatch triggers a **Tier-4 fallback**: look the name up within the same state and accept it **only** when exactly one county matches. All 54 rows are recovered rather than lost. Because a name-derived county is weaker evidence than a code-derived one, `StormEvent` gains **`FipsSource`** (`'code'` \| `'name'` \| `'none'`) so the two are never conflated downstream. Ambiguous or zero matches still quarantine. |
+| 17 | `BEGIN_DATE_TIME`/`END_DATE_TIME` were specified as "parsed to UTC datetimes". Two problems: the text column carries a **2-digit year** (`29-OCT-96`), ambiguous across 1996–2025; and `CZ_TIMEZONE` is a bare abbreviation (`CST`) in older files and offset-bearing (`CST-6`) in newer ones, with no DST indicator — so a UTC conversion would bake in an unverifiable assumption. | **Major** | Timestamps are built from the **integer** `BEGIN_YEARMONTH`/`DAY`/`TIME` columns (verified identical to the text column on all 48,534 rows of 1996) and stored as **local `TIMESTAMP`** with `CzTimezone` retained alongside. This is lossless — UTC remains derivable — and it makes "events in 1996" match NOAA's own published counts, which are keyed on local time. |
+| 18 | The event taxonomy was assumed fixed at "~48 labels". 1996 alone uses 34, and NOAA has renamed labels over the years (`Landslide` → `Debris Flow`). A loader that requires every label to be pre-seeded would reject real events over a taxonomy gap. | **Minor** | `event_type` is seeded with the full standardised list plus known legacy spellings; unseeded labels are **auto-registered** with category `'Unclassified'` so events still load, and `verify/noaa.sql` **fails** while any `'Unclassified'` row exists. A taxonomy gap is loud, not lossy. |
+
+| 19 | `CZ_TYPE` was assumed binary, `'C'` or `'Z'`. Across the full 1996–2026 range there is a **third value, `'M'` (marine zone)** — 7,513 rows, none of which exist in the 1996 file the design was validated against. Treating anything non-`'C'`/`'Z'` as unresolvable quarantined every one of them. | **Major** | `SourceCZType` accepts `'C' \| 'Z' \| 'M'`. Marine rows are retained with `FIPS = NULL` exactly like forecast zones — a marine zone spans water no county represents. The county-exclusion constraint is now "only `'C'` may carry a county" rather than an enumeration of the non-county types, so a fourth value cannot silently break it. Marine rows also carry NOAA pseudo-state codes (`81`–`95`: `GULF OF MEXICO`, `LAKE ERIE`, …) that are absent from `State`; no FK is asserted, so this is harmless. |
+
+> **Superseded:** correction #4 above (statewide → `FIPS NULL` + `IsStatewide`) is replaced by #9; correction #5 (per-capita undefined before 2009) is replaced by #12; correction #10's disposition is refined by #16.
+>
+> **Validation scope note.** Corrections #8–#18 were found against 1996 alone. #19 was found only when all 31 years loaded — a reminder that a single year is not a representative sample of a 30-year federal dataset, and that the acceptance tests are what caught it.
 
 ---
 
@@ -95,6 +103,8 @@ classDiagram
         +varchar TorFScale
         +varchar FloodCause
         +char1 SourceCZType
+        +varchar FipsSource
+        +varchar CzTimezone
         +decimal BeginLat
         +decimal BeginLon
         +text EventNarrative
@@ -248,8 +258,8 @@ Moving the narrative here eliminates the transitive dependency `EventID → Epis
 EventID → EpisodeID, FIPS, EventTypeID, BeginDateTime, EndDateTime,
           InjuriesDirect, InjuriesIndirect, DeathsDirect, DeathsIndirect,
           PropertyDamageUSD, CropDamageUSD, Magnitude, MagnitudeType,
-          TorFScale, FloodCause, SourceCZType, BeginLat, BeginLon,
-          EventNarrative
+          TorFScale, FloodCause, SourceCZType, FipsSource, CzTimezone,
+          BeginLat, BeginLon, EventNarrative
 ```
 
 `EventID` is NOAA's globally unique event identifier. State facts (→ `State` via `County`), event-type label/category (→ `EventType`), and episode narrative (→ `StormEpisode`) are removed; derivable columns (`YEAR`, `MONTH_NAME`, `STATE_FIPS`) are dropped. `FIPS` is nullable (NULL for zone events) and `PropertyDamageUSD`/`CropDamageUSD` are nullable (NULL for unrecorded damage). Every remaining non-key attribute depends only on `EventID`. In 3NF.
@@ -349,8 +359,8 @@ StormEvent(
     EpisodeID: BIGINT [FK to StormEpisode.EpisodeID, NULLABLE],
     FIPS: CHAR(5) [FK to County.FIPS, NULLABLE],   -- NULL when SourceCZType = 'Z'
     EventTypeID: INT [FK to EventType.EventTypeID],
-    BeginDateTime: DATETIME,
-    EndDateTime: DATETIME,
+    BeginDateTime: TIMESTAMP,                      -- LOCAL time, per CzTimezone
+    EndDateTime: TIMESTAMP,
     InjuriesDirect: INT,
     InjuriesIndirect: INT,
     DeathsDirect: INT,
@@ -362,6 +372,8 @@ StormEvent(
     TorFScale: VARCHAR(5),
     FloodCause: VARCHAR(50),
     SourceCZType: CHAR(1),                         -- 'C' or 'Z'
+    FipsSource: VARCHAR(6),                        -- 'code' | 'name' | 'none'
+    CzTimezone: VARCHAR(10),                       -- local zone of the timestamps
     BeginLat: DECIMAL(9,4),
     BeginLon: DECIMAL(9,4),
     EventNarrative: TEXT
@@ -431,8 +443,10 @@ Bulk yearly files; scoped to **1996–present** (48 standardized event types, po
 | `STATE`, `STATE_FIPS` | Used in ETL to build/resolve FIPS, then dropped (recoverable via County→State) | `County.FIPS` join |
 | `CZ_TYPE`, `CZ_FIPS`, `CZ_NAME` | When `CZ_TYPE='C'`: FIPS = `LPAD(STATE_FIPS,2)` + `LPAD(CZ_FIPS,3)` (**always `LPAD` — `STATE_FIPS` is an INT, so states `01`–`09` lose their leading zero otherwise; 3,138 of the 1996 county rows depend on this**), then resolved through `CountyFipsCrosswalk` to canonical. **Then a code↔name agreement check:** if `CZ_NAME` does not match `County.CountyName` for the resolved FIPS, quarantine as `NAME_CODE_MISMATCH` rather than load — `CZ_TYPE` is not fully trustworthy, and a zone number can collide with a real county FIPS and resolve to the wrong county silently. When `CZ_TYPE='Z'`: `FIPS` left **NULL** (a zone spans multiple counties and cannot be attributed to one); `SourceCZType` records the original type. | `StormEvent.FIPS`, `StormEvent.SourceCZType` |
 | `EVENT_TYPE` | Keep — normalized to lookup | `EventType` |
-| `BEGIN_DATE_TIME`, `END_DATE_TIME`, `CZ_TIMEZONE` | Keep — parsed to UTC datetimes | `StormEvent.BeginDateTime/EndDateTime` |
-| `BEGIN_YEARMONTH/DAY/TIME`, `END_*`, `YEAR`, `MONTH_NAME` | Drop — derivable from datetimes | — |
+| `BEGIN_YEARMONTH/DAY/TIME`, `END_*` | **Keep — these build the timestamps.** The integer parts are unambiguous; `BEGIN_DATE_TIME`'s 2-digit year (`29-OCT-96`) is not, across a 1996–2025 range. Verified identical on all 48,534 rows of 1996. | `StormEvent.BeginDateTime/EndDateTime` |
+| `BEGIN_DATE_TIME`, `END_DATE_TIME` | Drop — redundant with, and weaker than, the integer parts | — |
+| `CZ_TIMEZONE` | Keep. Timestamps are stored as **local** time, not UTC: the column is a bare abbreviation (`CST`) in older files and offset-bearing (`CST-6`) in newer ones, with no DST indicator, so a UTC conversion would bake in an unverifiable assumption. Lossless — UTC stays derivable — and it makes "events in 1996" match NOAA's own counts. | `StormEvent.CzTimezone` |
+| `YEAR`, `MONTH_NAME` | Drop — derivable from the timestamps | — |
 | `INJURIES_DIRECT/INDIRECT`, `DEATHS_DIRECT/INDIRECT` | Keep (0 is a real recorded value; `NOT NULL`) | casualty columns |
 | `DAMAGE_PROPERTY`, `DAMAGE_CROPS` | Keep — strings (`"10.00K"`, `"2.5M"`, `"0"`, `""`) parsed to integer USD. **`"" → NULL`** (not recorded) and **`"0" → 0`** (recorded zero) — the rule runs in both directions; 324 property and 845 crop rows carry a bare `"0"`. Suffixes `K`/`M`/`B` → ×10³/10⁶/10⁹. Unparseable values (e.g. the one observed `"0T"`) are **quarantined, never coerced**. | `PropertyDamageUSD`, `CropDamageUSD` (nullable) |
 | `MAGNITUDE`, `MAGNITUDE_TYPE`, `TOR_F_SCALE`, `FLOOD_CAUSE`, `CATEGORY` | Keep magnitude/scale/cause; drop `CATEGORY` (sparse) | event detail columns |
