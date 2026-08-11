@@ -84,7 +84,11 @@ SELECT r.damage_property AS raw, e.propertydamageusd AS parsed,
                    round(left(r.damage_property,-1)::numeric*1000000000))
             THEN 'PASS' ELSE 'FAIL' END AS result
 FROM storm_event e JOIN raw.storm_events r ON r.event_id=e.eventid
-WHERE r.damage_property ~ '[KMB]$'
+-- Must match the WELL-FORMED shape, not just the suffix: 44 rows carry a
+-- bare 'K' with no number, and left('K',-1) is '' -> numeric cast throws.
+-- Those rows are correctly quarantined as UNPARSEABLE_DAMAGE by the loader
+-- and must not be asserted against here.
+WHERE r.damage_property ~ '^[0-9]*\.?[0-9]+[KMB]$'
 ORDER BY e.propertydamageusd DESC LIMIT 6;
 
 \echo '=== 11. Referential integrity ==='

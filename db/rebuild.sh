@@ -202,15 +202,36 @@ else
 fi
 
 # --- verify -----------------------------------------------------------
+# The verify output is ~200 lines. Asking a human to spot one FAIL row or
+# one psql ERROR in that is a recipe for shipping a broken load, so the
+# script reads it instead and exits non-zero. `\bFAIL\b` catches assertion
+# rows; `ERROR:` catches a verify query that could not even run (a broken
+# assertion is untested, not passed).
 step "Verifying"
-docker exec -i "$CONTAINER" psql -U "$DBUSER" -d "$DB" -f - < "$SCRIPT_DIR/verify/census.sql"
-if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
-     "SELECT count(*) > 0 FROM femadisaster" | grep -q t; then
-  docker exec -i "$CONTAINER" psql -U "$DBUSER" -d "$DB" -f - < "$SCRIPT_DIR/verify/fema.sql"
-fi
-if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
-     "SELECT count(*) > 0 FROM storm_event" | grep -q t; then
-  docker exec -i "$CONTAINER" psql -U "$DBUSER" -d "$DB" -f - < "$SCRIPT_DIR/verify/noaa.sql"
-fi
+VERIFY_LOG="$(mktemp -t dip-verify.XXXXXX)"
+trap 'rm -f "$VERIFY_LOG"' EXIT
 
-echo; echo "Done. Every 'result' column above must read PASS."
+verify_one() { docker exec -i "$CONTAINER" psql -U "$DBUSER" -d "$DB" -f - < "$1"; }
+{
+  verify_one "$SCRIPT_DIR/verify/census.sql"
+  if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
+       "SELECT count(*) > 0 FROM femadisaster" | grep -q t; then
+    verify_one "$SCRIPT_DIR/verify/fema.sql"
+  fi
+  if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
+       "SELECT count(*) > 0 FROM storm_event" | grep -q t; then
+    verify_one "$SCRIPT_DIR/verify/noaa.sql"
+  fi
+} 2>&1 | tee "$VERIFY_LOG"
+
+n_fail=$(grep -cE '\bFAIL\b'  "$VERIFY_LOG" || true)
+n_err=$( grep -cE 'ERROR:'    "$VERIFY_LOG" || true)
+n_pass=$(grep -cE '\bPASS\b'  "$VERIFY_LOG" || true)
+
+echo
+if [ "$n_fail" -gt 0 ] || [ "$n_err" -gt 0 ]; then
+  echo "VERIFICATION FAILED -- ${n_fail} FAIL row(s), ${n_err} SQL error(s), ${n_pass} passing."
+  echo "Search the output above for 'FAIL' and 'ERROR:'. The load is NOT trustworthy."
+  exit 1
+fi
+echo "Done. ${n_pass} assertions PASS, 0 failures, 0 errors."
