@@ -76,6 +76,7 @@ db/
     001_dimensions.sql        state, county, countyfipscrosswalk, countydemographic
     002_facts_fema.sql        femadisaster, femacountydesignation, femaareadesignation, etl.reject_rows
     003_facts_noaa.sql        event_type, storm_episode, storm_event, etl.county_name_keys()
+    004_zone_bridge.sql       zone_county_crosswalk, storm_event_county, storm_event.sourcezone
   seeds/        curated rows that have no source file (hand-researched, few, stable)
     001_county_historical.sql       12 retired split/regroup county codes
     002_countyfipscrosswalk.sql      5 rename/merge code changes
@@ -86,6 +87,7 @@ db/
     fema_01_facts.sql         raw -> curated facts
     noaa_00_raw.sql           raw landing table (one file per year)
     noaa_01_facts.sql         raw -> curated facts, 4-tier county resolution
+    noaa_02_zone_bridge.sql   NWS zone -> county attribution (the bridge)
   verify/       acceptance tests — every `result` column must read PASS
     census.sql, fema.sql, noaa.sql
   rebuild.sh    orchestrates all of the above in FK-safe order
@@ -148,8 +150,9 @@ Expected row counts on success:
 | `countydemographic` | 94,270 | | `femaareadesignation` | 1,598 |
 | `staging_*` | 0 | | `etl.reject_rows` (FEMA) | 349 |
 | `raw.storm_events` (1996–2026) | 1,803,985 | | `storm_event` | 1,797,445 |
-| `storm_episode` | 397,177 | | `etl.reject_rows` (NOAA) | 6,590 |
-| `event_type` | 66 | | | |
+| `storm_episode` | 397,177 | | `etl.reject_rows` (NOAA) | 113,678 |
+| `event_type` | 66 | | `raw.nws_zone_county` | 4,875 |
+| `zone_county_crosswalk` | 4,818 | | `storm_event_county` | 2,213,099 |
 
 ## Source files
 
@@ -169,6 +172,7 @@ download script.
 | `co-est2025-alldata.csv` | `Census/relations/countydemographic/` | [PEP vintage 2025](https://www2.census.gov/programs-surveys/popest/datasets/2020-2025/counties/totals/) |
 | `DisasterDeclarationsSummaries.csv` | `FEMA/` | [OpenFEMA v2](https://www.fema.gov/openfema-data-page/disaster-declarations-summaries-v2) |
 | `StormEvents_details-ftp_v1.0_dYYYY_*.csv` | `NOAA/` | [NOAA Storm Events bulk](https://www.ncei.noaa.gov/pub/data/swdi/stormevents/csvfiles/) |
+| `bp<DDmmmYY>.dbx` (zone→county) | `NOAA/` | [NWS Zone-County Correlation](https://www.weather.gov/gis/ZoneCounty) |
 
 `rebuild.sh` mirrors the FEMA CSV into `raw.fema_declarations` itself (full `TRUNCATE` +
 `COPY`). If the CSV is absent it falls back to whatever is already in `raw`, so a refresh
@@ -194,3 +198,11 @@ more defensive than the file formats suggest.
   before 2022.
 - **The container has no host mount**, so `\copy` inside it cannot see host paths. Files
   are piped in over STDIN, which also keeps the loaders portable to RDS.
+- **County-grain queries must read `storm_event_county`, never `storm_event.fips`.** A zone
+  event covers N counties; the bridge carries the weight. `SUM(measure * allocation)` over
+  the bridge, `SUM(measure)` over `storm_event` for national totals. Verify tests 15–17
+  enforce that the two agree exactly.
+- **The NWS zone file has duplicate (state, zone, FIPS) triples** — a zone with several
+  disjoint polygons gets one row per polygon, differing only in centroid. The loader
+  `GROUP BY`s them; without that, `ON CONFLICT DO UPDATE` errors on the repeated key.
+- **Zone names run to 131 characters**, so `zonename` is `VARCHAR(200)`.

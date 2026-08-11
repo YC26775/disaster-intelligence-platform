@@ -80,7 +80,8 @@ if [ "${1:-}" = "--drop" ]; then
   # to county instead of the tables themselves, leaving storm_event holding
   # stale rows with no referential integrity -- and migration 003's
   # CREATE TABLE IF NOT EXISTS would then skip recreating it.
-  psql_c "DROP TABLE IF EXISTS storm_event, storm_episode, event_type,
+  psql_c "DROP TABLE IF EXISTS storm_event_county, zone_county_crosswalk,
+                                storm_event, storm_episode, event_type,
                                 femacountydesignation, femaareadesignation, femadisaster,
                                 countydemographic, countyfipscrosswalk, county, state,
                                 etl.reject_rows CASCADE;"
@@ -92,6 +93,7 @@ psql_f "$SCRIPT_DIR/migrations/000_schemas.sql"
 psql_f "$SCRIPT_DIR/migrations/001_dimensions.sql"
 psql_f "$SCRIPT_DIR/migrations/002_facts_fema.sql"
 psql_f "$SCRIPT_DIR/migrations/003_facts_noaa.sql"
+psql_f "$SCRIPT_DIR/migrations/004_zone_bridge.sql"
 
 # --- census: stage ----------------------------------------------------
 step "Staging Census sources"
@@ -197,6 +199,31 @@ if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
   step "Loading NOAA facts"
   psql_f "$SCRIPT_DIR/seeds/003_event_type.sql"
   psql_f "$SCRIPT_DIR/load/noaa_01_facts.sql"
+
+  # NWS zone->county attribution. Optional: without the file, zone events
+  # simply stay county-less, exactly as before.
+  ZONE_FILE=$(find "$DATA_DIR/NOAA" -maxdepth 1 -type f -name 'bp*.dbx' 2>/dev/null | sort | tail -1)
+  if [ -n "$ZONE_FILE" ]; then
+    step "Mirroring NWS zone-county file: $(basename "$ZONE_FILE")"
+    # CRLF, like CO-99-10: Postgres locks onto the line ending from row 1,
+    # so an LF-only \. terminator would look like an embedded newline.
+    bytetr -d '\r' < "$ZONE_FILE" \
+      | copy_in "raw.nws_zone_county FROM STDIN WITH (FORMAT csv, DELIMITER '|')"
+    # Vintage from the filename stamp (bp16ap26 -> 2026-04-16), so a newer
+    # download re-dates the crosswalk instead of silently inheriting.
+    zstamp=$(basename "$ZONE_FILE" | sed -E 's/^bp([0-9]{2})([a-z]{3})([0-9]{2})\.dbx$/\3-\2-\1/')
+    zvint=$(python3 -c "
+import sys,datetime
+try:
+    d=datetime.datetime.strptime(sys.argv[1],'%y-%b-%d'); print(d.strftime('%Y-%m-%d'))
+except Exception: print('2026-04-16')" "$zstamp" 2>/dev/null || echo '2026-04-16')
+    echo "    crosswalk vintage: $zvint"
+    step "Building zone->county bridge"
+    { echo "SET dip.zone_vintage = '$zvint';"; cat "$SCRIPT_DIR/load/noaa_02_zone_bridge.sql"; } \
+      | $PSQL -f -
+  else
+    step "SKIPPING zone bridge -- no bp*.dbx file in $DATA_DIR/NOAA"
+  fi
 else
   step "SKIPPING NOAA -- no year files and raw.storm_events is empty"
 fi

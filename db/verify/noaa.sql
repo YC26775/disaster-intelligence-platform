@@ -5,14 +5,22 @@
 -- =====================================================================
 
 \echo '=== 1. Nothing lost: loaded + rejected = raw ==='
+-- Only LOAD failures belong in this reconciliation. UNPARSEABLE_DAMAGE and
+-- the ZONE_* codes are ATTRIBUTION failures: the event IS in storm_event
+-- (with NULL damage or NULL fips), so counting them here would claim rows
+-- went missing that did not. An explicit allowlist, not a NOT IN list --
+-- the latter silently miscounts every reason code added later, which is
+-- exactly how the zone codes first broke this test.
 SELECT (SELECT count(*) FROM raw.storm_events)                                        AS raw_rows,
        (SELECT count(*) FROM storm_event)                                             AS loaded,
        (SELECT count(DISTINCT sourcekey) FROM etl.reject_rows
-         WHERE sourcesystem='NOAA' AND reasoncode <> 'UNPARSEABLE_DAMAGE')            AS rejected,
+         WHERE sourcesystem='NOAA'
+           AND reasoncode IN ('UNMAPPED_FIPS','NAME_CODE_MISMATCH'))                  AS not_loaded,
        CASE WHEN (SELECT count(*) FROM raw.storm_events)
                  = (SELECT count(*) FROM storm_event)
                  + (SELECT count(DISTINCT sourcekey) FROM etl.reject_rows
-                     WHERE sourcesystem='NOAA' AND reasoncode <> 'UNPARSEABLE_DAMAGE')
+                     WHERE sourcesystem='NOAA'
+                       AND reasoncode IN ('UNMAPPED_FIPS','NAME_CODE_MISMATCH'))
             THEN 'PASS' ELSE 'FAIL' END AS result;
 
 \echo '=== 2. GUARDRAIL -- zone/marine events carry NO county ==='
@@ -37,9 +45,12 @@ SELECT count(*) AS unclassified_labels,
 FROM event_type WHERE normalizedcategory = 'Unclassified';
 SELECT noaalabel FROM event_type WHERE normalizedcategory='Unclassified' ORDER BY 1;
 
-\echo '=== 6. Quarantine breakdown -- only the three known categories ==='
+\echo '=== 6. Quarantine breakdown -- only known categories ==='
+\echo '    LOAD failures: UNMAPPED_FIPS, NAME_CODE_MISMATCH (row not in storm_event)'
+\echo '    ATTRIBUTION failures: UNPARSEABLE_DAMAGE, ZONE_* (row loaded, one facet failed)'
 SELECT reasoncode, count(*) AS n,
-       CASE WHEN reasoncode IN ('UNMAPPED_FIPS','NAME_CODE_MISMATCH','UNPARSEABLE_DAMAGE')
+       CASE WHEN reasoncode IN ('UNMAPPED_FIPS','NAME_CODE_MISMATCH',
+                                'UNPARSEABLE_DAMAGE','ZONE_UNMAPPED','ZONE_NAME_MISMATCH')
             THEN 'PASS' ELSE 'FAIL' END AS result
 FROM etl.reject_rows WHERE sourcesystem='NOAA' GROUP BY 1 ORDER BY 2 DESC;
 
@@ -116,7 +127,9 @@ FROM storm_event;
 SELECT t.normalizedcategory,
        count(*) FILTER (WHERE e.sourcecztype='C')  AS county_events,
        count(*) FILTER (WHERE e.sourcecztype<>'C') AS zone_marine_events,
-       round(100.0*count(*) FILTER (WHERE e.sourcecztype<>'C')/count(*),1) AS pct_invisible
+       -- 3dp, NOT 1dp: rounding 99.994 to "100.0" made me claim Drought and
+       -- Heat had zero county coverage when they have 5 and 12 events.
+       round(100.0*count(*) FILTER (WHERE e.sourcecztype<>'C')/count(*),3) AS pct_invisible
 FROM storm_event e JOIN event_type t ON t.eventtypeid=e.eventtypeid
 GROUP BY 1 HAVING count(*) > 100 ORDER BY pct_invisible DESC;
 
@@ -131,3 +144,55 @@ JOIN countydemographic d ON d.fips = e.fips
                         AND d.vintageyear = EXTRACT(YEAR FROM e.begindatetime)::int
 WHERE e.sourcecztype = 'C'
 GROUP BY 1,2,3,4 ORDER BY events_that_year DESC LIMIT 5;
+
+\echo '=== 15. ZONE BRIDGE -- conservation: no double counting =========='
+\echo '    SUM(damage x allocation) over the bridge MUST equal SUM(damage)'
+\echo '    over the events it covers. This is what makes fan-out safe.'
+SELECT round(sum(b.allocation),6) AS total_allocation,
+       count(DISTINCT b.eventid)  AS events_attributed,
+       CASE WHEN abs(sum(b.allocation) - count(DISTINCT b.eventid)) < 0.001
+            THEN 'PASS' ELSE 'FAIL' END AS result
+FROM storm_event_county b;
+
+\echo '=== 16. ZONE BRIDGE -- every event allocates to exactly 1.0 ==='
+SELECT count(*) AS events_not_summing_to_one,
+       CASE WHEN (SELECT count(*) FROM storm_event_county) = 0 THEN 'FAIL (bridge empty)'
+            WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS result
+FROM (SELECT eventid, sum(allocation) AS a FROM storm_event_county
+      GROUP BY eventid HAVING abs(sum(allocation)-1.0) > 0.000001) t;
+
+\echo '=== 17. ZONE BRIDGE -- damage conservation in dollars ==='
+-- Single pass. The earlier three-correlated-subquery form fanned out
+-- parallel workers and hit the container's 64 MB /dev/shm.
+WITH per_event AS (
+    SELECT e.eventid, e.propertydamageusd AS dmg, sum(b.allocation) AS alloc
+    FROM storm_event e
+    JOIN storm_event_county b ON b.eventid = e.eventid
+    WHERE e.propertydamageusd IS NOT NULL
+    GROUP BY e.eventid, e.propertydamageusd
+)
+SELECT sum(dmg)                    AS event_total,
+       round(sum(dmg * alloc))     AS bridge_total,
+       CASE WHEN count(*) = 0 THEN 'FAIL (bridge empty)'
+            WHEN abs(sum(dmg * alloc) - sum(dmg)) < 1000 THEN 'PASS'
+            ELSE 'FAIL' END        AS result
+FROM per_event;
+
+\echo '=== 18. ZONE BRIDGE -- marine events never attributed to a county ==='
+SELECT count(*) AS marine_in_bridge,
+       CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS result
+FROM storm_event_county b JOIN storm_event e ON e.eventid=b.eventid
+WHERE e.sourcecztype='M';
+
+\echo '=== 19. ZONE BRIDGE -- attribution coverage (informational) ==='
+SELECT e.sourcecztype,
+       count(*) AS events,
+       count(*) FILTER (WHERE EXISTS (SELECT 1 FROM storm_event_county b WHERE b.eventid=e.eventid)) AS attributed,
+       round(100.0*count(*) FILTER (WHERE EXISTS (SELECT 1 FROM storm_event_county b WHERE b.eventid=e.eventid))/count(*),1) AS pct
+FROM storm_event e GROUP BY 1 ORDER BY 1;
+
+\echo '=== 20. ZONE BRIDGE -- county coverage before vs after ==='
+SELECT (SELECT count(*) FROM storm_event WHERE sourcecztype='C' AND fips IS NOT NULL) AS county_coded_only,
+       (SELECT count(DISTINCT eventid) FROM storm_event_county)                      AS with_zone_bridge,
+       (SELECT count(DISTINCT eventid) FROM storm_event_county)
+     - (SELECT count(*) FROM storm_event WHERE sourcecztype='C' AND fips IS NOT NULL) AS events_gained;

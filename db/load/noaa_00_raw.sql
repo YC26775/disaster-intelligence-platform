@@ -71,3 +71,28 @@ CREATE UNIQUE INDEX IF NOT EXISTS storm_events_event_id_uidx
     ON raw.storm_events (event_id);
 CREATE INDEX IF NOT EXISTS storm_events_year_idx
     ON raw.storm_events (year);
+
+-- ---------------------------------------------------------------------
+-- NWS Zone-County Correlation file (weather.gov/gis/ZoneCounty).
+-- Pipe-delimited, CRLF, .dbx extension but plain text. One row per
+-- (zone, county) overlap. Mirror only -- curation happens in
+-- noaa_02_zone_bridge.sql.
+--
+-- Full replace: the file is a single current snapshot, so TRUNCATE+COPY
+-- is both simpler and genuinely idempotent.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS raw.nws_zone_county (
+    state      TEXT,   -- 2-char postal
+    zone       TEXT,   -- 3-char zone number
+    cwa        TEXT,
+    name       TEXT,   -- zone name; used to detect zone-number reuse
+    state_zone TEXT,   -- state || zone, e.g. 'NM201'
+    county     TEXT,
+    fips       TEXT,   -- 5-char county FIPS
+    time_zone  TEXT,
+    fe_area    TEXT,
+    lat        TEXT,
+    lon        TEXT
+);
+
+TRUNCATE raw.nws_zone_county;

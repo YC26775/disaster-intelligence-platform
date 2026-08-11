@@ -89,6 +89,13 @@ WITH parsed AS (
         LPAD(r.state_fips::text, 2, '0')     AS statefips,
         LPAD(r.state_fips::text, 2, '0') || LPAD(r.cz_fips::text, 3, '0') AS raw5,
         etl.county_name_keys(btrim(COALESCE(r.cz_name,''))) AS namekeys,
+        -- Zone key in the NWS file's STATE_ZONE form ('NM201'), so the
+        -- curated layer can reach the zone crosswalk without touching raw.
+        -- NULL for marine pseudo-states (GULF OF MEXICO etc.) -- no
+        -- zone-county file covers them, so nothing usable is lost.
+        (SELECT s2.statecode FROM state s2
+          WHERE s2.statefips = LPAD(r.state_fips::text,2,'0'))
+          || LPAD(r.cz_fips::text,3,'0')                     AS zonekey,
         -- Build timestamps from the INTEGER parts, not begin_date_time:
         -- the text column carries a 2-digit year ('29-OCT-96'), ambiguous
         -- across 1996-2026. Verified identical on all 1996 rows.
@@ -171,7 +178,7 @@ INSERT INTO storm_event (
     eventid, episodeid, fips, eventtypeid, begindatetime, enddatetime, cztimezone,
     injuriesdirect, injuriesindirect, deathsdirect, deathsindirect,
     propertydamageusd, cropdamageusd, magnitude, magnitudetype, torfscale,
-    floodcause, sourcecztype, fipssource, beginlat, beginlon, eventnarrative
+    floodcause, sourcecztype, fipssource, sourcezone, beginlat, beginlon, eventnarrative
 )
 SELECT
     d.event_id, d.episode_id,
@@ -183,6 +190,7 @@ SELECT
     d.magnitude, d.magtype, d.torf, d.floodcause,
     d.cztype,
     CASE d.verdict WHEN 'code' THEN 'code' WHEN 'name' THEN 'name' ELSE 'none' END,
+    CASE WHEN d.cztype = 'Z' THEN d.zonekey END,
     d.begin_lat, d.begin_lon, d.evnarr
 FROM _resolved d
 JOIN event_type et ON et.noaalabel = d.label
@@ -207,6 +215,7 @@ ON CONFLICT (eventid) DO UPDATE SET
     floodcause        = EXCLUDED.floodcause,
     sourcecztype      = EXCLUDED.sourcecztype,
     fipssource        = EXCLUDED.fipssource,
+    sourcezone        = EXCLUDED.sourcezone,
     beginlat          = EXCLUDED.beginlat,
     beginlon          = EXCLUDED.beginlon,
     eventnarrative    = EXCLUDED.eventnarrative;

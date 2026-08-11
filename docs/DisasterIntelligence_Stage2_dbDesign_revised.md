@@ -40,6 +40,9 @@ The revision above was reasoned from the source documentation. The corrections b
 
 | 19 | `CZ_TYPE` was assumed binary, `'C'` or `'Z'`. Across the full 1996–2026 range there is a **third value, `'M'` (marine zone)** — 7,513 rows, none of which exist in the 1996 file the design was validated against. Treating anything non-`'C'`/`'Z'` as unresolvable quarantined every one of them. | **Major** | `SourceCZType` accepts `'C' \| 'Z' \| 'M'`. Marine rows are retained with `FIPS = NULL` exactly like forecast zones — a marine zone spans water no county represents. The county-exclusion constraint is now "only `'C'` may carry a county" rather than an enumeration of the non-county types, so a fourth value cannot silently break it. Marine rows also carry NOAA pseudo-state codes (`81`–`95`: `GULF OF MEXICO`, `LAKE ERIE`, …) that are absent from `State`; no FK is asserted, so this is harmless. |
 
+| 20 | Zone (`CZ_TYPE='Z'`) events were retained with `FIPS NULL` and excluded from county grain, removing 729,555 events (41%) and making Drought, Heat and Winter effectively unusable per-county. The documented remedy — "explode Z into one row per county" — is **wrong**: `EventID` is `StormEvent`'s PK so N rows cannot share it, and copying damage to N counties would make national totals N× too large. | **Major** | Added `ZoneCountyCrosswalk` (from the NWS Zone-County Correlation file) and a **bridge** `StormEventCounty(EventID, FIPS, Allocation)`. `StormEvent` keeps one row per event with measures stored once; multiplicity and weights live in the bridge. County queries read `SUM(measure × Allocation)`; national totals read `StormEvent` and cannot double-count. Allocation is **equal (1/N)** for MVP — a stated simplification, mitigated by 89% of zones overlapping exactly one county. `StormEvent` also gains `SourceZone` so the curated layer never has to reach into `raw`. |
+| 21 | Applying a **current** zone file to 1996 events assumes zone numbers mean the same thing across 30 years. I first assessed this as unmeasurable. It is partly measurable. | **Major** | Two findings from data, not intuition: coverage does **not** decay with age (1996 resolves at 87.3%, 2017 at 74.6%), so the residual is not accumulating drift; and drift is **detectable via zone name** — 91.8% of resolvable zone events have `CZ_NAME` matching the file's `ZoneName` exactly, 3.6% on prefix, and the **4.6% that disagree are quarantined** as `ZONE_NAME_MISMATCH` instead of attributed. Residual unfixable case: a zone redrawn while keeping its name. Disclosed via `CrosswalkVintage` on every crosswalk row. |
+
 > **Superseded:** correction #4 above (statewide → `FIPS NULL` + `IsStatewide`) is replaced by #9; correction #5 (per-capita undefined before 2009) is replaced by #12; correction #10's disposition is refined by #16.
 >
 > **Validation scope note.** Corrections #8–#18 were found against 1996 alone. #19 was found only when all 31 years loaded — a reminder that a single year is not a representative sample of a 30-year federal dataset, and that the acceptance tests are what caught it.
@@ -105,6 +108,7 @@ classDiagram
         +varchar FloodCause
         +char1 SourceCZType
         +varchar FipsSource
+        +char5 SourceZone
         +varchar CzTimezone
         +decimal BeginLat
         +decimal BeginLon
@@ -139,6 +143,19 @@ classDiagram
         +boolean PaProgramDeclared
         +boolean HmProgramDeclared
     }
+    class ZoneCountyCrosswalk {
+        +char2 StateCode [PK, FK]
+        +char3 Zone [PK]
+        +char5 FIPS [PK, FK]
+        +varchar ZoneName
+        +date CrosswalkVintage
+    }
+    class StormEventCounty {
+        +bigint EventID [PK, FK]
+        +char5 FIPS [PK, FK]
+        +decimal Allocation
+        +varchar AllocationMethod
+    }
     class AiQueryLog {
         +int QueryID [PK]
         +text QuestionText
@@ -157,6 +174,9 @@ classDiagram
     FemaDisaster "1" --> "0..*" FemaCountyDesignation : designates counties (1-to-Many)
     FemaDisaster "1" --> "0..*" FemaAreaDesignation : designates non-county areas (1-to-Many)
     FemaDisaster "0..*" --> "0..*" County : affects via FemaCountyDesignation
+    StormEvent "1" --> "0..*" StormEventCounty : attributed to counties (1-to-Many)
+    County "1" --> "0..*" StormEventCounty : receives attribution (1-to-Many)
+    County "1" --> "0..*" ZoneCountyCrosswalk : overlapped by zone (1-to-Many)
 ```
 
 > `AiQueryLog` is a standalone application entity (no FK relationships); it records every natural-language query submitted to the AI Disaster Analyst. `CountyFipsCrosswalk` is an ETL-support entity that maps every historical or variant FIPS code observed in NOAA/FEMA to the current canonical `County.FIPS`. `FemaAreaDesignation` holds the FEMA designations that have **no county** — statewide declarations and tribal/reservation areas — so that `FemaCountyDesignation.FIPS` can be `NOT NULL` and act as a true junction between `FemaDisaster` and `County`.
@@ -374,6 +394,7 @@ StormEvent(
     FloodCause: VARCHAR(50),
     SourceCZType: CHAR(1),                         -- 'C' or 'Z'
     FipsSource: VARCHAR(6),                        -- 'code' | 'name' | 'none'
+    SourceZone: CHAR(5),                           -- 'NM201'; NULL unless CZ_TYPE='Z'
     CzTimezone: VARCHAR(10),                       -- local zone of the timestamps
     BeginLat: DECIMAL(9,4),
     BeginLon: DECIMAL(9,4),
@@ -417,6 +438,28 @@ FemaAreaDesignation(
     PaProgramDeclared: BOOLEAN NOT NULL,
     HmProgramDeclared: BOOLEAN NOT NULL,
     PRIMARY KEY (DisasterNumber, StateFIPS, PlaceCode)
+)
+
+-- Zone -> county overlap, from the NWS Zone-County Correlation file.
+-- CrosswalkVintage is load-bearing: the file is a CURRENT snapshot and NWS
+-- reuses zone numbers, so every zone-derived figure must be able to state
+-- which snapshot produced it.
+ZoneCountyCrosswalk(
+    StateCode: CHAR(2) [PK, FK to State.StateCode],
+    Zone: CHAR(3) [PK],
+    FIPS: CHAR(5) [PK, FK to County.FIPS],
+    ZoneName: VARCHAR(80),
+    CrosswalkVintage: DATE
+)
+
+-- THE county-grain access path. A zone event fans out here, NOT in
+-- StormEvent -- EventID is StormEvent's PK and duplicating the row would
+-- multiply its damage by N. Weights make the attribution explicit.
+StormEventCounty(
+    EventID: BIGINT [PK, FK to StormEvent.EventID],
+    FIPS: CHAR(5) [PK, FK to County.FIPS],
+    Allocation: DECIMAL(12,10),                    -- sums to 1.0 per event
+    AllocationMethod: VARCHAR(8)                   -- 'exact' | 'equal'
 )
 
 AiQueryLog(

@@ -214,25 +214,110 @@ LEFT JOIN countyfipscrosswalk x ON x.rawfips = p.raw_fips
 GROUP BY COALESCE(x.canonicalfips, p.raw_fips), p.year;
 ```
 
-## 1.5 The NOAA Zone-to-County Crosswalk:
-You do not filter out the 'Z' events permanently. Instead, you need a second crosswalk table.
+## 1.5 The NOAA Zone-to-County Crosswalk — IMPLEMENTED
 
-The National Weather Service publishes a "Public Zone to County Correlation File" (often found as a text/CSV file on the NWS GIS page). Because a single weather zone often overlaps multiple counties, this file maps every zone_fips to its constituent county_fips.
+**Status: built.** `zone_county_crosswalk` + `storm_event_county` bridge, loaded by
+`db/load/noaa_02_zone_bridge.sql` from the NWS Zone-County Correlation file
+(https://www.weather.gov/gis/ZoneCounty, `bp<DDmmmYY>.dbx`, pipe-delimited, CRLF).
 
 ### data sources:  
 https://www.weather.gov/gis/ZoneCounty
 
-Your new pipeline for NOAA looks like this:
-### Split:
-Separate NOAA events into two buckets: 'C' events and 'Z' events.
-### Pass 'C' through:
-Send the 'C' events straight to your Census dim_county crosswalk.
-### Explode 'Z':
-Join your 'Z' events to the NWS Zone-to-County Correlation file. If a blizzard hit Zone A, and Zone A covers Counties 1, 2, and 3, your database will create three rows (one for each county).
-### Merge:
-Now that your 'Z' events have actual County FIPS codes, you pass them into your Census dim_county crosswalk just like the others.
 
-This way, every disaster—whether it's a localized tornado or a sprawling blizzard—gets accurately mapped to the modern county map.
+### Why a BRIDGE table, not a fan-out of storm_event
+
+The original plan here said: *"If a blizzard hit Zone A, and Zone A covers Counties 1, 2 and
+3, your database will create three rows."* Implemented literally that breaks two things:
+
+1. `storm_event.EventID` is the PRIMARY KEY — three rows cannot share it.
+2. **Damage would triple.** Copying a $3M blizzard to 3 counties makes the national total
+   $9M; `SUM` over counties would stop equalling `SUM` over events.
+
+So multiplicity lives in a relationship table instead:
+
+```
+storm_event_county (eventid, fips, allocation, allocationmethod)  PK (eventid, fips)
+```
+
+`storm_event` stays one row per event with its measures stored **once**; the bridge carries
+the weights. County-grain queries read `SUM(damage * allocation)`; national totals read
+`storm_event` directly and can never double-count. Acceptance tests 15–17 enforce this.
+
+### Allocation weighting: EQUAL (1/N) — a deliberate MVP simplification
+
+Every zone event is split evenly across the N counties its zone overlaps.
+
+**This is known to be wrong for damage and casualties**, which concentrate where people
+live: a blizzard over a zone containing one city and four rural counties did not do 20% of
+its damage in each. Equal weighting was chosen because it needs no extra data and is easy to
+reason about, not because it is accurate.
+
+Mitigating factor: **89% of zones (3,640 of 4,080) overlap exactly one county**, so for the
+large majority `allocation = 1.0` and no modelling judgement is involved at all. The
+weighting only bites on the remaining 11%.
+
+**Future improvement** — swap the weight without touching any consumer, because
+`allocation` is a stored column and `allocationmethod` records the provenance:
+
+| method | basis | better for |
+| :-- | :-- | :-- |
+| `equal` (current) | 1/N | nothing in particular; a neutral default |
+| `area` | county area ∩ zone area | physical extent — snowfall, drought |
+| `population` | county population share of zone | damage and casualties |
+
+### The vintage problem, and how far it is actually solved
+
+The NWS file is a **current snapshot** — one vintage, no history. NWS redraws zone
+boundaries and reuses zone numbers, so mapping a 1996 event through a 2026 file assumes the
+zone meant the same thing then.
+
+Two things were measured rather than assumed:
+
+**1. Coverage does NOT decay with age.** The intuition that old events would resolve worse
+is wrong:
+
+| year | resolvable | | year | resolvable |
+| :-- | --: | :-- | :-- | --: |
+| 1996 | 87.3% | | 2017 | **74.6%** (worst) |
+| 2009 | 79.5% | | 2026 | 94.9% |
+
+1996 resolves *better* than 2017, so the residual is not drift accumulating over time.
+
+**2. Drift is partially DETECTABLE.** The file carries the zone `NAME`, and NOAA's `CZ_NAME`
+travels with the event. If a zone number was redrawn or reassigned, the names diverge:
+
+| | share of resolvable zone events |
+| :-- | --: |
+| names match exactly | 91.8% |
+| names match on prefix (NOAA abbreviates) | 3.6% |
+| **names DISAGREE → quarantined, not attributed** | **4.6%** |
+
+So ~95% carry positive corroborating evidence that the current mapping still applies, and
+the ~5% that do not are held back as `ZONE_NAME_MISMATCH` rather than silently
+mis-attributed. Same principle as the county code↔name check: a successful join is
+necessary but not sufficient.
+
+**What remains genuinely unfixable:** a zone whose boundary shifted while *keeping its name*
+passes the check and is attributed with the wrong county set. Nothing in the available data
+can detect that. It is disclosed, not hidden: every bridge row carries
+`allocationmethod='equal'` and every crosswalk row carries `crosswalkvintage`, so any
+zone-derived figure can state which snapshot produced it — and a future historical zone file
+can be loaded and the difference measured.
+
+### Quarantine reasons (attribution failures, not load failures)
+
+The event itself always loads into `storm_event` with `FIPS NULL`; only the county
+attribution fails. These are excluded from verify test 1's load reconciliation.
+
+| reason | meaning |
+| :-- | :-- |
+| `ZONE_UNMAPPED` | zone key absent from the current NWS file (retired zone) |
+| `ZONE_NAME_MISMATCH` | zone present but NOAA's name disagrees — possible redraw/reuse |
+
+Marine rows (`SourceCZType='M'`, and `'Z'` rows under NOAA pseudo-states like
+`GULF OF MEXICO`) are **not** quarantined: a marine zone has no county by nature, so there
+is no failure to report.
+
 ## 2. Clean and Route the Fact Tables:
 Process your storm_events and fema_declarations tables independently.Read the raw cz_fips / fips_county_code from both.Look up the code in your dim_county crosswalk to assign the stable canonical_county_id.~~Crucial for NOAA: Filter out cz_type = 'Z' (Forecast Zones) and only keep cz_type = 'C' (Counties) so you are comparing apples to apples. If you leave Zones in, your county rankings will be severely skewed.~~
 
