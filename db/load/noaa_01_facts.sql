@@ -7,9 +7,11 @@
 -- FOUR-TIER county resolution for CZ_TYPE='C'. A resolution-success check
 -- alone is NOT sufficient -- NOAA sometimes puts a forecast-ZONE number in
 -- cz_fips on a row labelled 'C', and that number can collide with a real
--- county FIPS. It then resolves perfectly, to the wrong county. In
--- Oklahoma 1996 that silently mis-places 28 events (40025 is labelled
--- OKLAHOMA but resolves to Cimarron County, pop. 3,000).
+-- county FIPS. It then resolves perfectly, to the wrong county -- e.g.
+-- Oklahoma's 40025 is labelled OKLAHOMA but resolves to Cimarron County
+-- (pop. 3,000). Measured over 1996-2026 this affects FOUR states, and
+-- Georgia is the worst: GA 58 events / 47 counties, OK 28 / 14, IL 1, VA 1.
+-- Alaska adds 85 more whose codes resolve to nothing at all.
 --
 --   Tier 1  LPAD both parts, concatenate            -> raw5
 --   Tier 2  resolve through the crosswalk           -> COALESCE(canon, raw5)

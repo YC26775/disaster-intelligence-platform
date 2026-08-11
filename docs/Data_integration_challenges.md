@@ -44,13 +44,34 @@ ORDER BY n_events DESC;
   > 1. Quaratine the corrupt data and safely check by human later(preferred) or  
   > 2. NOAA Zone-to-County Crosswalk
 
-### 1. Oklahoma (40xxx): the actual bug
+### 1. Oklahoma (40xxx) — and Georgia, Illinois, Virginia: the actual bug
 **Explain**:  
   > They are real, current, ordinary counties that absolutely exist in County table. However, Real US county FIPS county-portions are almost always odd but they're all even.
 
-**Solve**:  
-  > 1. Quaratine the corrupt data and safely check by human later(preferred) or  
-  > 2. Look up the FIPS by name of county and state instead and replace the wrong FIPS.
+**Scope correction (measured over all 31 years, not just 1996):** this is **not** Oklahoma-specific,
+and quarantining is **not** the right disposition.
+
+| state | silently mis-resolved | distinct counties affected |
+| :-- | --: | --: |
+| Georgia | 58 | 47 |
+| Oklahoma | 28 | 14 |
+| Illinois | 1 | 1 |
+| Virginia | 1 | 1 |
+
+Georgia is worse than Oklahoma. Separately, Alaska contributes 85 rows whose codes resolve to
+*nothing* and which the same mechanism recovers.
+
+**Solve** — implemented in `db/load/noaa_01_facts.sql` as Tier 3 + Tier 4:
+  > 1. After crosswalk resolution, require `cz_name` to AGREE with `county.countyname`
+  >    (via `etl.county_name_keys()`, which handles "DE KALB"/"DeKalb", "Doña Ana",
+  >    and the "Richmond city" vs "Charles City County" ambiguity).
+  > 2. On disagreement, look the name up **within the same state** and accept it only when
+  >    exactly one county matches; tag the row `fipssource='name'` so name-derived geography
+  >    is never mistaken for code-derived.
+  > 3. Zero or 2+ matches still quarantine as `NAME_CODE_MISMATCH` — never force-matched.
+  >
+  > Result: 257 events recovered, 0 silent mis-resolutions remaining nationwide, 39 quarantined
+  > (all genuine zone names like "YUKON FLATS NEARBY UPLANDS" that match no county).
 
 # The Implementation Plan
 To solve this, you need to abandon the idea of a direct join and instead use a dimensional modeling approach. You will build a central "spine" for your geography and time, and attach NOAA and FEMA data to that spine independently.
