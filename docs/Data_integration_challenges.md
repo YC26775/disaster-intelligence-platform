@@ -219,6 +219,9 @@ You do not filter out the 'Z' events permanently. Instead, you need a second cro
 
 The National Weather Service publishes a "Public Zone to County Correlation File" (often found as a text/CSV file on the NWS GIS page). Because a single weather zone often overlaps multiple counties, this file maps every zone_fips to its constituent county_fips.
 
+### data sources:  
+https://www.weather.gov/gis/ZoneCounty
+
 Your new pipeline for NOAA looks like this:
 ### Split:
 Separate NOAA events into two buckets: 'C' events and 'Z' events.
