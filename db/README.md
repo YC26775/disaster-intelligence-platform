@@ -53,7 +53,15 @@ If you do not see that line, it failed — scroll up, the error is printed. Left
 ```
 
 Use `--drop` when a source's *shape* changes, not just its values: the normal path upserts
-and therefore never deletes rows that vanished upstream.
+and therefore never deletes rows that vanished upstream. `--drop` removes the curated tables
+only — the `raw` schema is never touched, so no re-download is needed.
+
+**Known limitation — interrupted mirror.** The raw mirror steps are `TRUNCATE`-then-`COPY`
+(FEMA) and `DELETE year`-then-`COPY` (NOAA), and each pair is two separate statements. If a
+run dies in between — the machine sleeps, Docker stops — that one raw table (or one NOAA
+year) is left empty. Nothing is lost: the source file is on disk and re-running `rebuild.sh`
+restores it, and `verify/*.sql` test 1 fails loudly while it is inconsistent. Curated tables
+are unaffected because the transforms upsert.
 
 **Verified:** a `--drop` rebuild produces tables byte-identical (md5 of all rows) to the
 hand-built database, across `state`, `county`, `countyfipscrosswalk`, `countydemographic`,

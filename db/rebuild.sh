@@ -76,7 +76,12 @@ need "$CENSUS/countydemographic/co-est2025-alldata.csv"
 
 if [ "${1:-}" = "--drop" ]; then
   step "Dropping curated tables (raw landing tables are left alone)"
-  psql_c "DROP TABLE IF EXISTS femacountydesignation, femaareadesignation, femadisaster,
+  # NOAA tables MUST be listed. Without them, CASCADE would drop their FKs
+  # to county instead of the tables themselves, leaving storm_event holding
+  # stale rows with no referential integrity -- and migration 003's
+  # CREATE TABLE IF NOT EXISTS would then skip recreating it.
+  psql_c "DROP TABLE IF EXISTS storm_event, storm_episode, event_type,
+                                femacountydesignation, femaareadesignation, femadisaster,
                                 countydemographic, countyfipscrosswalk, county, state,
                                 etl.reject_rows CASCADE;"
 fi
