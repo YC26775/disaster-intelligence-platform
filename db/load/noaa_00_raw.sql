@@ -78,8 +78,10 @@ CREATE INDEX IF NOT EXISTS storm_events_year_idx
 -- (zone, county) overlap. Mirror only -- curation happens in
 -- noaa_02_zone_bridge.sql.
 --
--- Full replace: the file is a single current snapshot, so TRUNCATE+COPY
--- is both simpler and genuinely idempotent.
+-- Full replace on load, but the TRUNCATE lives in rebuild.sh next to the
+-- COPY -- NOT here. This file runs unconditionally; the zone file is
+-- optional. Truncating here would empty the table on every run that has
+-- no bp*.dbx present, and nothing would refill it.
 -- ---------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS raw.nws_zone_county (
     state      TEXT,   -- 2-char postal
@@ -94,5 +96,3 @@ CREATE TABLE IF NOT EXISTS raw.nws_zone_county (
     lat        TEXT,
     lon        TEXT
 );
-
-TRUNCATE raw.nws_zone_county;

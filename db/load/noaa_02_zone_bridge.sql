@@ -7,11 +7,22 @@
 -- ---------------------------------------------------------------------
 -- THE VINTAGE PROBLEM, AND HOW FAR IT IS ACTUALLY SOLVED
 -- ---------------------------------------------------------------------
--- The NWS file is a CURRENT snapshot (one vintage, no history). NWS
--- redraws zone boundaries and reuses zone numbers, so mapping a 1996 event
--- through a 2026 file assumes zone NM201 covered the same counties then.
--- That assumption is sometimes wrong and there is no historical file to
--- check it against.
+-- The NWS file is a CURRENT snapshot. NWS redraws zone boundaries and
+-- reuses zone numbers, so mapping a 1996 event through a 2026 file assumes
+-- zone NM201 covered the same counties then.
+--
+-- VERIFIED (weather.gov/gis/ZoneCounty, checked): that page publishes only
+-- TWO files -- bp18mr25.dbx (2025-03-18) and bp16ap26.dbx (2026-04-16).
+-- There is no archive. Both are recent, so even loading both would only
+-- date-correct 2025+ events; nothing there helps 1996-2024.
+--
+-- zone_county_crosswalk therefore holds ONE vintage: its PK is
+-- (statecode, zone, fips) and a second file would UPDATE those rows, not
+-- sit beside them. Supporting true per-event-date lookup needs
+-- effective-dating -- PK (statecode, zone, fips, validfrom) plus validto,
+-- with the bridge selecting the vintage covering each event's date. That
+-- is a small change, deliberately NOT made yet: with no historical files
+-- to load it would add machinery with nothing to put in it.
 --
 -- It is NOT, however, undetectable. The file carries the zone NAME, and
 -- NOAA's own CZ_NAME travels with the event. If a zone number has been

@@ -267,9 +267,18 @@ weighting only bites on the remaining 11%.
 
 ### The vintage problem, and how far it is actually solved
 
-The NWS file is a **current snapshot** — one vintage, no history. NWS redraws zone
-boundaries and reuses zone numbers, so mapping a 1996 event through a 2026 file assumes the
-zone meant the same thing then.
+The NWS file is a **current snapshot**. NWS redraws zone boundaries and reuses zone numbers,
+so mapping a 1996 event through a 2026 file assumes the zone meant the same thing then.
+
+**Verified:** https://www.weather.gov/gis/ZoneCounty publishes only **two** files —
+`bp18mr25.dbx` (2025-03-18) and `bp16ap26.dbx` (2026-04-16). There is **no archive**, and
+both are recent, so even loading both would only date-correct 2025+ events. A true
+per-event-date lookup would need effective-dating on `zone_county_crosswalk`
+(PK gains `validfrom`, plus `validto`, and the bridge picks the vintage covering the event
+date). That change is small but deliberately not made: with no historical files to load it
+would be machinery with nothing to put in it. If a historical archive is ever located
+(third-party NWS shapefile archives may carry one — unverified), this is the upgrade path,
+and `crosswalkvintage` is already recorded so the difference could be measured.
 
 Two things were measured rather than assumed:
 

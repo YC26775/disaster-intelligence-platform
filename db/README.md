@@ -152,7 +152,12 @@ Expected row counts on success:
 | `raw.storm_events` (1996–2026) | 1,803,985 | | `storm_event` | 1,797,445 |
 | `storm_episode` | 397,177 | | `etl.reject_rows` (NOAA) | 113,678 |
 | `event_type` | 66 | | `raw.nws_zone_county` | 4,875 |
-| `zone_county_crosswalk` | 4,818 | | `storm_event_county` | 2,213,099 |
+| `zone_county_crosswalk` | 4,791 | | `storm_event_county` | 1,739,737 |
+
+`zone_county_crosswalk` is 4,791 not 4,875: 57 rows are territory FIPS with no county, and
+27 more are duplicate (state, zone, FIPS) triples collapsed by the loader.
+`storm_event_county` holds **1,739,737 rows for 1,636,738 distinct events** — the excess is
+the zone fan-out, one row per county a zone overlaps.
 
 ## Source files
 

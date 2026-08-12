@@ -205,6 +205,10 @@ if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
   ZONE_FILE=$(find "$DATA_DIR/NOAA" -maxdepth 1 -type f -name 'bp*.dbx' 2>/dev/null | sort | tail -1)
   if [ -n "$ZONE_FILE" ]; then
     step "Mirroring NWS zone-county file: $(basename "$ZONE_FILE")"
+    # TRUNCATE here, not in noaa_00_raw.sql: that file runs unconditionally
+    # and the zone file is optional, so truncating there would empty the
+    # table on any run without a bp*.dbx and never refill it.
+    psql_c "TRUNCATE raw.nws_zone_county;"
     # CRLF, like CO-99-10: Postgres locks onto the line ending from row 1,
     # so an LF-only \. terminator would look like an embedded newline.
     bytetr -d '\r' < "$ZONE_FILE" \
