@@ -77,12 +77,15 @@ db/
     002_facts_fema.sql        femadisaster, femacountydesignation, femaareadesignation, etl.reject_rows
     003_facts_noaa.sql        event_type, storm_episode, storm_event, etl.county_name_keys()
     004_zone_bridge.sql       zone_county_crosswalk, storm_event_county, storm_event.sourcezone
+    005_noaa_state_crosswalk.sql  NOAA territory state codes (PR 99 -> 72)
   seeds/        curated rows that have no source file (hand-researched, few, stable)
     001_county_historical.sql       12 retired split/regroup county codes
     002_countyfipscrosswalk.sql      5 rename/merge code changes
     003_event_type.sql              NOAA label -> analytical category
+    004_noaa_state_crosswalk.sql    4 NOAA territory state codes
   load/         source file -> table transforms, prefixed by dataset
     census_00_staging.sql .. census_04_cleanup.sql
+    census_03b_pr.sql         Puerto Rico municipios (separate Census products)
     fema_00_raw.sql           raw landing table (mirror of the CSV)
     fema_01_facts.sql         raw -> curated facts
     noaa_00_raw.sql           raw landing table (one file per year)
@@ -147,17 +150,19 @@ Expected row counts on success:
 | `state` | 57 | | `raw.fema_declarations` | 70,088 |
 | `county` | 3,234 | | `femadisaster` | 5,214 |
 | `countyfipscrosswalk` | 5 | | `femacountydesignation` | 67,304 |
-| `countydemographic` | 94,270 | | `femaareadesignation` | 1,598 |
+| `countydemographic` | 96,610 | | `femaareadesignation` | 1,598 |
 | `staging_*` | 0 | | `etl.reject_rows` (FEMA) | 349 |
+| `noaa_state_crosswalk` | 4 | | of which PR (`72*`) | 2,340 |
 | `raw.storm_events` (1996–2026) | 1,803,985 | | `storm_event` | 1,797,445 |
-| `storm_episode` | 397,177 | | `etl.reject_rows` (NOAA) | 113,678 |
+| `storm_episode` | 397,177 | | `etl.reject_rows` (NOAA) | 110,674 |
 | `event_type` | 66 | | `raw.nws_zone_county` | 4,875 |
-| `zone_county_crosswalk` | 4,791 | | `storm_event_county` | 1,739,737 |
+| `zone_county_crosswalk` | 4,791 | | `storm_event_county` | 1,753,092 |
 
 `zone_county_crosswalk` is 4,791 not 4,875: 57 rows are territory FIPS with no county, and
 27 more are duplicate (state, zone, FIPS) triples collapsed by the loader.
-`storm_event_county` holds **1,739,737 rows for 1,636,738 distinct events** — the excess is
-the zone fan-out, one row per county a zone overlaps.
+`storm_event_county` holds **1,753,092 rows** — more rows than events because a zone event
+fans out to every county its zone overlaps. `countydemographic` includes **2,340 Puerto Rico
+rows**, of which **234 are interpolated** (`source = 'PR-99-1-INT'`, 1996-1998).
 
 ## Source files
 
@@ -211,3 +216,11 @@ more defensive than the file formats suggest.
   disjoint polygons gets one row per polygon, differing only in centroid. The loader
   `GROUP BY`s them; without that, `ON CONFLICT DO UPDATE` errors on the repeated key.
 - **Zone names run to 131 characters**, so `zonename` is `VARCHAR(200)`.
+- **Puerto Rico ships in separate Census products** (`PR/` subfolder) and NOAA codes it as
+  `STATE_FIPS = 99`, not 72 — see `noaa_state_crosswalk`. The county code is deliberately
+  NOT remapped; only the state is, and only to feed the name lookup.
+- **`countydemographic` holds 234 MODELLED rows** — PR 1996-1998, `source = 'PR-99-1-INT'`,
+  interpolated because Census publishes no annual PR municipio series for the 1990s. Every
+  other row is a published figure. Exclude with `source NOT LIKE '%-INT'`.
+- **`etl.reject_rows` is rebuilt, not appended.** Each fact loader deletes its own source's
+  rejects first, so a row that starts loading successfully stops being reported as rejected.

@@ -15,8 +15,8 @@ UNION ALL SELECT 'county (historical)', count(*), 12,
        CASE WHEN count(*)=12 THEN 'PASS' ELSE 'FAIL' END FROM county WHERE ishistorical
 UNION ALL SELECT 'countyfipscrosswalk', count(*), 5,
        CASE WHEN count(*)=5 THEN 'PASS' ELSE 'FAIL' END FROM countyfipscrosswalk
-UNION ALL SELECT 'countydemographic', count(*), 94270,
-       CASE WHEN count(*)=94270 THEN 'PASS' ELSE 'FAIL' END FROM countydemographic;
+UNION ALL SELECT 'countydemographic', count(*), 96610,
+       CASE WHEN count(*)=96610 THEN 'PASS' ELSE 'FAIL' END FROM countydemographic;
 
 \echo '=== 2. GUARDRAIL -- crosswalk/county mutual exclusivity ==='
 \echo '    A legacy code is EITHER a crosswalk rawfips OR a historical county row, never both.'
@@ -56,10 +56,15 @@ SELECT count(*) AS null_region, 6 AS expected,
 FROM state WHERE censusregion IS NULL;
 
 \echo '=== 6. GUARDRAIL -- population vintages must not overlap ==='
-SELECT 'years owned by >1 source' AS check, count(*) AS n,
+-- Scoped per STATE, not globally. Census publishes Puerto Rico in separate
+-- products, so PR legitimately carries different source tags in the same
+-- years as the mainland. A global check would flag that as a violation;
+-- the invariant that actually matters is that no single county-year is
+-- ever written by two vintages, which the (fips,year) check below covers.
+SELECT '(state,year) owned by >1 source' AS check, count(*) AS n,
        CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS result
-FROM (SELECT vintageyear FROM countydemographic
-      GROUP BY vintageyear HAVING count(DISTINCT source)>1) t
+FROM (SELECT substr(fips,1,2) AS st, vintageyear FROM countydemographic
+      GROUP BY 1,2 HAVING count(DISTINCT source)>1) t
 UNION ALL SELECT '(fips,year) written twice', count(*),
        CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END
 FROM (SELECT fips, vintageyear FROM countydemographic
@@ -67,9 +72,11 @@ FROM (SELECT fips, vintageyear FROM countydemographic
 
 \echo '=== 7. Vintage ranges + row counts ==='
 SELECT source, min(vintageyear) AS min_yr, max(vintageyear) AS max_yr, count(*) AS n_rows,
+       -- mainland counts + Puerto Rico (78 municipios per year)
        CASE WHEN (source,min(vintageyear),max(vintageyear),count(*)) IN (
-              ('CO-99-10',1996,1999,12556), ('PEP-V2010',2000,2009,31420),
-              ('PEP-V2020',2010,2019,31430),('PEP-V2025',2020,2025,18864))
+              ('CO-99-10',1996,1999,12556),    ('PR-99-1-INT',1996,1998,234),
+              ('PR-99-1',1999,1999,78),        ('PEP-V2010',2000,2009,32200),
+              ('PEP-V2020',2010,2019,32210),   ('PEP-V2025',2020,2025,19332))
             THEN 'PASS' ELSE 'FAIL' END AS result
 FROM countydemographic GROUP BY source ORDER BY min(vintageyear);
 
@@ -90,11 +97,23 @@ SELECT fips, vintageyear, population, 61253,
 FROM countydemographic WHERE fips='51019' AND vintageyear=1996 AND source='CO-99-10';
 
 \echo '=== 10. National totals match published Census figures at vintage boundaries ==='
-SELECT vintageyear, sum(population) AS us_total, expected,
+\echo '    Scoped to the 50 states + DC: the published US resident-population'
+\echo '    figure EXCLUDES Puerto Rico, so PR is asserted separately below.'
+SELECT vintageyear, sum(population) AS us_total_excl_pr, expected,
        CASE WHEN sum(population)=expected THEN 'PASS' ELSE 'FAIL' END AS result
 FROM countydemographic
 JOIN (VALUES (2000,282162411::bigint),(2010,309327143)) AS e(yr,expected)
   ON e.yr = vintageyear
+WHERE substr(fips,1,2) <> '72'
+GROUP BY vintageyear, expected ORDER BY vintageyear;
+
+\echo '=== 10b. Puerto Rico totals match its own published series ==='
+SELECT vintageyear, sum(population) AS pr_total, expected,
+       CASE WHEN sum(population)=expected THEN 'PASS' ELSE 'FAIL' END AS result
+FROM countydemographic
+JOIN (VALUES (1999,3889507::bigint),(2000,3810605),(2010,3721525)) AS e(yr,expected)
+  ON e.yr = vintageyear
+WHERE substr(fips,1,2) = '72'
 GROUP BY vintageyear, expected ORDER BY vintageyear;
 
 \echo '=== 11. Continuity spot check -- Harris County TX should be smooth ==='
@@ -102,9 +121,38 @@ SELECT vintageyear, source, population FROM countydemographic
 WHERE fips='48201' AND vintageyear IN (1996,1999,2000,2009,2010,2019,2020,2025)
 ORDER BY vintageyear;
 
-\echo '=== 12. Known gap (informational, not a failure): PR has no population ==='
-SELECT c.statecode, count(*) AS counties_with_no_population_in_2025
+\echo '=== 12. Every current county now has 2025 population (PR gap closed) ==='
+SELECT count(*) AS counties_with_no_population_in_2025,
+       CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS result
 FROM county c
 LEFT JOIN countydemographic d ON d.fips=c.fips AND d.vintageyear=2025
-WHERE NOT c.ishistorical AND d.fips IS NULL
-GROUP BY 1 ORDER BY 2 DESC;
+WHERE NOT c.ishistorical AND d.fips IS NULL;
+
+\echo '=== 13. PUERTO RICO coverage (was zero rows in every year) ==='
+SELECT source, min(vintageyear) AS min_yr, max(vintageyear) AS max_yr,
+       count(DISTINCT fips) AS municipios, count(*) AS rows,
+       CASE WHEN count(DISTINCT fips)=78 THEN 'PASS' ELSE 'FAIL' END AS result
+FROM countydemographic WHERE substr(fips,1,2)='72'
+GROUP BY source ORDER BY min(vintageyear);
+
+\echo '=== 14. PR: no county-year gap 1996-2025 ==='
+SELECT count(*) AS pr_county_years_missing,
+       CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS result
+FROM (SELECT c.fips, y.yr FROM county c
+      CROSS JOIN generate_series(1996,2025) y(yr)
+      WHERE c.statecode='PR') x
+LEFT JOIN countydemographic d ON d.fips=x.fips AND d.vintageyear=x.yr
+WHERE d.fips IS NULL;
+
+\echo '=== 15. INTERPOLATED rows are isolated and labelled ==='
+\echo '    Only 1996-1998 PR may be modelled; everything else is published.'
+SELECT source, min(vintageyear) AS min_yr, max(vintageyear) AS max_yr, count(*) AS rows,
+       CASE WHEN source='PR-99-1-INT' AND min(vintageyear)=1996 AND max(vintageyear)=1998
+            THEN 'PASS' ELSE 'FAIL' END AS result
+FROM countydemographic WHERE source LIKE '%-INT' GROUP BY source;
+
+\echo '=== 16. PR national totals track the published series ==='
+SELECT vintageyear, sum(population) AS pr_total, string_agg(DISTINCT source,',') AS src
+FROM countydemographic WHERE substr(fips,1,2)='72'
+  AND vintageyear IN (1996,1999,2000,2010,2020,2025)
+GROUP BY 1 ORDER BY 1;

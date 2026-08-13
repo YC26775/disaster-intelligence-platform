@@ -66,4 +66,46 @@ CREATE UNLOGGED TABLE staging_pep_v2025 (
     pop2024 TEXT, pop2025 TEXT
 );
 
+-- ---------------------------------------------------------------------
+-- Puerto Rico. Census publishes PR municipios in SEPARATE products from
+-- the 50-state county files -- which is why PR had zero demographic rows
+-- until now. Three files cover 2000-2025 cleanly; the 1990s file carries
+-- only two endpoints (see census_03b_pr.sql).
+-- ---------------------------------------------------------------------
+
+-- pr-99-1.txt: fixed-layout text, 1990 census + 1999 estimate only.
+DROP TABLE IF EXISTS staging_pr_9099_raw;
+CREATE UNLOGGED TABLE staging_pr_9099_raw (line TEXT);
+
+-- prm-est00int-agesex-5yr.csv, filtered on the host to SEX=0/AGEGRP=0
+-- (the all-ages both-sexes total row) -> 78 municipios.
+--
+-- The NAME column is deliberately NOT loaded. This file is LATIN-1 ("Añasco"
+-- is the single byte 0xF1) and COPY into a UTF8 database rejects it. We key
+-- on the numeric MUNICIPIO code, so cutting the name out sidesteps the
+-- encoding entirely rather than transcoding a column we never use.
+DROP TABLE IF EXISTS staging_pr_v2010;
+CREATE UNLOGGED TABLE staging_pr_v2010 (
+    sumlev TEXT, municipio TEXT,
+    pop2000 TEXT, pop2001 TEXT, pop2002 TEXT, pop2003 TEXT, pop2004 TEXT,
+    pop2005 TEXT, pop2006 TEXT, pop2007 TEXT, pop2008 TEXT, pop2009 TEXT
+);
+
+-- PRM-EST2020.csv, cut to SUMLEV, COUNTY and POPESTIMATE2010-2019.
+DROP TABLE IF EXISTS staging_pr_v2020;
+CREATE UNLOGGED TABLE staging_pr_v2020 (
+    sumlev TEXT, county TEXT,
+    pop2010 TEXT, pop2011 TEXT, pop2012 TEXT, pop2013 TEXT, pop2014 TEXT,
+    pop2015 TEXT, pop2016 TEXT, pop2017 TEXT, pop2018 TEXT, pop2019 TEXT
+);
+
+-- cc-est2025-agesex-72.csv, cut to SUMLEV, MUNICIPIO, YEAR, POPESTIMATE.
+-- YEAR is a CODE not a year: 1 = 2020 census base, 2 = Jul 2020,
+-- 3 = Jul 2021 ... 7 = Jul 2025. Code 1 is dropped (it is the census base,
+-- not a July estimate, and would not be comparable to the mainland rows).
+DROP TABLE IF EXISTS staging_pr_v2025;
+CREATE UNLOGGED TABLE staging_pr_v2025 (
+    sumlev TEXT, municipio TEXT, yearcode TEXT, popestimate TEXT
+);
+
 COMMIT;

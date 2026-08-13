@@ -335,3 +335,111 @@ FEMA and NOAA use different names for the same events. You need to create a dim_
 
 ## 4. Join Only at the Aggregate Level:
 Since row-to-row joins are impossible, you join the datasets at the grain of County + Time Window + Event Category. You will write a query that asks: "In canonical county X, during Month Y, for Disaster Type Z, how many NOAA events occurred, how much damage was recorded, and was there an active FEMA declaration?" This correlation replaces the direct join.
+
+
+---
+
+# 4. Puerto Rico: two separate defects with one root cause
+
+PR was broken in both directions — no population data, and its storm events quarantined —
+because **PR is published separately from the 50 states by both agencies**, and each loader
+read only the mainland product.
+
+## 4.1 CountyDemographic had ZERO Puerto Rico rows
+
+`co-est*` county files cover the 50 states + DC only. All 78 municipios had no population in
+any year, so per-capita was undefined for all of PR. Census publishes municipios as distinct
+products:
+
+| years | file | source tag | rows |
+| :-- | :-- | :-- | --: |
+| 1996–1998 | `pr-99-1.txt` (interpolated) | `PR-99-1-INT` | 234 |
+| 1999 | `pr-99-1.txt` (published) | `PR-99-1` | 78 |
+| 2000–2009 | `prm-est00int-agesex-5yr.csv` | `PEP-V2010` | 780 |
+| 2010–2019 | `PRM-EST2020.csv` | `PEP-V2020` | 780 |
+| 2020–2025 | `cc-est2025-agesex-72.csv` | `PEP-V2025` | 468 |
+
+Vintage ownership matches the mainland exactly, so no county-year is written twice.
+Verified against published totals: 2000 = 3,810,605 · 2010 = 3,721,525 · 1999 = 3,889,507.
+
+### The 1996–1998 gap and why those rows are tagged `-INT`
+
+**Census publishes no annual PR municipio series for the 1990s.** Verified:
+`popest/tables/1990-2000/municipios/totals/` contains exactly one file, and the intercensal
+county files under `1990-2000/intercensal/st-co/` stop at FIPS 56 — there is no 72.
+`pr-99-1.txt` carries only two population columns: the **April 1 1990 census** and the
+**July 1 1999 estimate**.
+
+So 1999 is published and needs no modelling. 1996–1998 do not exist and are **geometrically
+interpolated** per municipio:
+
+```
+pop(t) = pop1990 × (pop1999 / pop1990) ^ ((t − 1990.25) / 9.25)
+```
+
+Geometric rather than linear because populations compound and it cannot go negative;
+`1990.25` / `9.25` are the true date offsets (census is April 1, estimate is July 1).
+
+**These 234 rows are the only modelled values in the entire database.** Everything else is a
+published government figure. The `-INT` suffix is the contract — a consumer that must not
+mix measured and modelled data filters with:
+
+```sql
+WHERE source NOT LIKE '%-INT'
+```
+
+`verify/census.sql` test 15 asserts `PR-99-1-INT` is the *only* interpolated source and that
+it spans exactly 1996–1998. Accuracy: the interpolated 1996 PR total is ~0.4% below the
+Census state-level 1996 estimate.
+
+**Better options if accuracy matters later:** control the interpolation to a published
+state-level annual PR total (interpolate municipio *shares*, apply the known total), which
+removes the aggregate error and leaves only the distribution assumption.
+
+### A real discontinuity to disclose
+
+1999 → 2000 drops 3,889,507 → 3,810,605 (**−2.0%**). This is the same postcensal-vs-
+intercensal seam as the mainland's 1999→2000 (+2.9%), in the opposite direction: the 1999
+postcensal estimate over-projected PR and the 2000 census corrected it down. Not a load bug;
+disclose it on any trend crossing that boundary.
+
+## 4.2 NOAA codes Puerto Rico as STATE_FIPS 99, not 72
+
+5,194 county-coded PR events quarantined as `UNMAPPED_FIPS`. The cause was not the county
+code at all — it was the **state**: every lookup keyed on the state FIPS missed, because the
+dimension knows PR as 72.
+
+Fixed with `noaa_state_crosswalk`, an exceptions-only table in the same spirit as
+`countyfipscrosswalk`:
+
+| NOAA | canonical | |
+| :-- | :-- | :-- |
+| 99 | 72 | Puerto Rico |
+| 96 | 78 | U.S. Virgin Islands |
+| 97 | 60 | American Samoa |
+| 98 | 66 | Guam |
+
+Marine pseudo-states (81–95: `GULF OF MEXICO`, `LAKE ERIE`, …) are deliberately **absent** —
+they are water, not states, and inventing a mapping would push marine events into a state's
+county rollups.
+
+**Critical subtlety: the county code is NOT remapped.** `raw5` keeps NOAA's original `99011`,
+which resolves to nothing — and that is correct. NOAA's `cz_fips` for PR is an internal
+pseudo-zone number, so rebuilding it as `72011` would yield a real municipio that is simply
+the *wrong* one — precisely the Oklahoma silent-mis-resolution failure. The canonical state
+is used **only** for the evidence-based name lookup: 77 of 99 distinct PR `cz_name` values
+match exactly one municipio. The other 22 are multi-name forecast zones
+(`FAJARDO RIO GRANDE`) and correctly stay quarantined.
+
+VI/AS/GU are mapped too but still quarantine, because `county` has no rows for them (the
+Gazetteer excludes territories). That is now the *honest* reason — a county-dimension gap,
+not a state mismatch — and it points at the real fix.
+
+## 4.3 reject_rows must be rebuilt, not appended
+
+Fixing 4.2 exposed a latent bug: the loaders only ever `INSERT ... ON CONFLICT DO NOTHING`
+into `etl.reject_rows`. An event that used to fail and now succeeds kept its stale reject row
+for ever, so the quarantine would have permanently over-reported by 5,194. Both fact loaders
+now `DELETE FROM etl.reject_rows WHERE sourcesystem = ...` before rebuilding it — the reject
+table is derived like everything else downstream of `raw`, and must reflect the current
+loader rather than the union of every loader that ever ran.

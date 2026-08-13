@@ -95,8 +95,15 @@ CREATE TABLE IF NOT EXISTS countydemographic (
     population  INT         NOT NULL,
     PRIMARY KEY (fips, vintageyear, source),
     CONSTRAINT countydemographic_population_chk CHECK (population >= 0),
+    -- PR-99-1     published July 1999 PR municipio estimate
+    -- PR-99-1-INT  1996-1998 PR, INTERPOLATED between the 1990 census and
+    --              the 1999 estimate -- Census publishes no annual PR
+    --              municipio series for the 1990s. The '-INT' suffix is the
+    --              contract: a modelled value must never be mistaken for a
+    --              published one. Filter with source NOT LIKE '%-INT'.
     CONSTRAINT countydemographic_source_chk
-        CHECK (source IN ('CO-99-10','PEP-V2010','PEP-V2020','PEP-V2025')),
+        CHECK (source IN ('CO-99-10','PEP-V2010','PEP-V2020','PEP-V2025',
+                          'PR-99-1','PR-99-1-INT')),
     CONSTRAINT countydemographic_year_chk
         CHECK (vintageyear BETWEEN 1990 AND 2100)
 );

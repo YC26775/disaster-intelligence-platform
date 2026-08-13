@@ -17,6 +17,17 @@
 BEGIN;
 
 -- ---------------------------------------------------------------------
+-- STEP 0 -- clear this source's quarantine before rebuilding it.
+-- reject_rows is DERIVED, like every other table downstream of raw: it
+-- must reflect the CURRENT loader, not the union of every loader that has
+-- ever run. Without this, an event that used to fail and now succeeds
+-- keeps its stale reject row and the quarantine over-reports for ever --
+-- which is exactly what happened when the Puerto Rico state crosswalk
+-- turned 5,194 UNMAPPED_FIPS rows into successful loads.
+-- ---------------------------------------------------------------------
+DELETE FROM etl.reject_rows WHERE sourcesystem = 'FEMA';
+
+-- ---------------------------------------------------------------------
 -- STEP 1 -- Disaster-level facts (dedup 70,088 raw rows -> 5,214)
 -- ---------------------------------------------------------------------
 INSERT INTO femadisaster (

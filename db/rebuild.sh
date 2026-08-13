@@ -73,6 +73,10 @@ need "$CENSUS/countydemographic/CO-99-10.txt"
 need "$CENSUS/countydemographic/co-est00int-tot.csv"
 need "$CENSUS/countydemographic/co-est2020-alldata.csv"
 need "$CENSUS/countydemographic/co-est2025-alldata.csv"
+need "$CENSUS/countydemographic/PR/pr-99-1.txt"
+need "$CENSUS/countydemographic/PR/prm-est00int-agesex-5yr.csv"
+need "$CENSUS/countydemographic/PR/PRM-EST2020.csv"
+need "$CENSUS/countydemographic/PR/cc-est2025-agesex-72.csv"
 
 if [ "${1:-}" = "--drop" ]; then
   step "Dropping curated tables (raw landing tables are left alone)"
@@ -80,7 +84,7 @@ if [ "${1:-}" = "--drop" ]; then
   # to county instead of the tables themselves, leaving storm_event holding
   # stale rows with no referential integrity -- and migration 003's
   # CREATE TABLE IF NOT EXISTS would then skip recreating it.
-  psql_c "DROP TABLE IF EXISTS storm_event_county, zone_county_crosswalk,
+  psql_c "DROP TABLE IF EXISTS storm_event_county, zone_county_crosswalk, noaa_state_crosswalk,
                                 storm_event, storm_episode, event_type,
                                 femacountydesignation, femaareadesignation, femadisaster,
                                 countydemographic, countyfipscrosswalk, county, state,
@@ -94,6 +98,7 @@ psql_f "$SCRIPT_DIR/migrations/001_dimensions.sql"
 psql_f "$SCRIPT_DIR/migrations/002_facts_fema.sql"
 psql_f "$SCRIPT_DIR/migrations/003_facts_noaa.sql"
 psql_f "$SCRIPT_DIR/migrations/004_zone_bridge.sql"
+psql_f "$SCRIPT_DIR/migrations/005_noaa_state_crosswalk.sql"
 
 # --- census: stage ----------------------------------------------------
 step "Staging Census sources"
@@ -125,6 +130,24 @@ bytecut -d, -f1,4,5,10-19 < "$CENSUS/countydemographic/co-est2020-alldata.csv" \
 bytecut -d, -f1,4,5,9-14  < "$CENSUS/countydemographic/co-est2025-alldata.csv" \
   | copy_in "staging_pep_v2025 FROM STDIN WITH (FORMAT csv, HEADER)"
 
+# --- Puerto Rico: separate Census products, hence separate files -------
+PR="$CENSUS/countydemographic/PR"
+bytetr -d '\r' < "$PR/pr-99-1.txt" \
+  | copy_in "staging_pr_9099_raw(line) FROM STDIN WITH (FORMAT csv, DELIMITER E'\x02', QUOTE E'\x01', ESCAPE E'\x01')"
+#   prm-est00int-agesex-5yr : keep only the all-ages both-sexes total row
+#   (SEX=0, AGEGRP=0), 78 municipios out of 4,446 age/sex rows, and only
+#   SUMLEV/MUNICIPIO/POPESTIMATE2000-2009 -- the NAME column is LATIN-1
+#   ("Añasco" = 0xF1) and would be rejected by COPY into a UTF8 database.
+LC_ALL=C awk -F, 'NR==1 || ($4=="0" && $5=="0")' "$PR/prm-est00int-agesex-5yr.csv" \
+  | bytecut -d, -f1,2,7-16 \
+  | copy_in "staging_pr_v2010 FROM STDIN WITH (FORMAT csv, HEADER)"
+#   PRM-EST2020 : SUMLEV(1) COUNTY(3) POPESTIMATE2010-2019(8-17)
+bytecut -d, -f1,3,8-17 < "$PR/PRM-EST2020.csv" \
+  | copy_in "staging_pr_v2020 FROM STDIN WITH (FORMAT csv, HEADER)"
+#   cc-est2025-agesex-72 : SUMLEV(1) MUNICIPIO(2) YEAR(4) POPESTIMATE(5)
+bytecut -d, -f1,2,4,5 < "$PR/cc-est2025-agesex-72.csv" \
+  | copy_in "staging_pr_v2025 FROM STDIN WITH (FORMAT csv, HEADER)"
+
 # --- census: transform (order is forced by the FKs) -------------------
 step "Building dimensions"
 psql_f "$SCRIPT_DIR/load/census_01_state.sql"       # state first
@@ -132,6 +155,7 @@ psql_f "$SCRIPT_DIR/load/census_02_county.sql"      # then current counties
 psql_f "$SCRIPT_DIR/seeds/001_county_historical.sql"    # then retired split codes
 psql_f "$SCRIPT_DIR/seeds/002_countyfipscrosswalk.sql"  # then crosswalk (FK -> county)
 psql_f "$SCRIPT_DIR/load/census_03_demographics.sql"    # then population
+psql_f "$SCRIPT_DIR/load/census_03b_pr.sql"            # then Puerto Rico
 psql_f "$SCRIPT_DIR/load/census_04_cleanup.sql"
 
 # --- fema -------------------------------------------------------------
@@ -198,6 +222,7 @@ if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
      "SELECT count(*) > 0 FROM raw.storm_events" | grep -q t; then
   step "Loading NOAA facts"
   psql_f "$SCRIPT_DIR/seeds/003_event_type.sql"
+  psql_f "$SCRIPT_DIR/seeds/004_noaa_state_crosswalk.sql"
   psql_f "$SCRIPT_DIR/load/noaa_01_facts.sql"
 
   # NWS zone->county attribution. Optional: without the file, zone events

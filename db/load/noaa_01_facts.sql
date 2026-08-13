@@ -13,6 +13,7 @@
 -- Georgia is the worst: GA 58 events / 47 counties, OK 28 / 14, IL 1, VA 1.
 -- Alaska adds 85 more whose codes resolve to nothing at all.
 --
+--   Tier 0  resolve NOAA's state code to canonical (PR 99 -> 72 etc.)
 --   Tier 1  LPAD both parts, concatenate            -> raw5
 --   Tier 2  resolve through the crosswalk           -> COALESCE(canon, raw5)
 --   Tier 3  cz_name must AGREE with county.countyname
@@ -30,6 +31,17 @@
 -- =====================================================================
 
 BEGIN;
+
+-- ---------------------------------------------------------------------
+-- STEP 0 -- clear this source's quarantine before rebuilding it.
+-- reject_rows is DERIVED, like every other table downstream of raw: it
+-- must reflect the CURRENT loader, not the union of every loader that has
+-- ever run. Without this, an event that used to fail and now succeeds
+-- keeps its stale reject row and the quarantine over-reports for ever --
+-- which is exactly what happened when the Puerto Rico state crosswalk
+-- turned 5,194 UNMAPPED_FIPS rows into successful loads.
+-- ---------------------------------------------------------------------
+DELETE FROM etl.reject_rows WHERE sourcesystem = 'NOAA';
 
 -- ---------------------------------------------------------------------
 -- STEP 1 -- event_type: auto-register labels missing from the seed.
@@ -86,7 +98,19 @@ WITH parsed AS (
         -- GUARDRAIL: state_fips is an INT, so states 01-09 have already
         -- lost their leading zero. Without LPAD they build a 4-digit code
         -- and silently fail to resolve.
-        LPAD(r.state_fips::text, 2, '0')     AS statefips,
+        -- Canonical state FIPS. NOAA numbers territories its own way
+        -- (PR=99, VI=96, AS=97, GU=98); resolve through the crosswalk with
+        -- the identity default, exactly like countyfipscrosswalk. Without
+        -- this, every PR lookup keyed on the state misses and 5,194 real
+        -- events quarantine as UNMAPPED_FIPS.
+        COALESCE(ns.statefips, LPAD(r.state_fips::text, 2, '0')) AS statefips,
+        -- raw5 deliberately keeps NOAA's ORIGINAL state code, not the
+        -- canonical one. For PR that means '99011', which resolves to no
+        -- county -- and that is correct: NOAA's cz_fips for PR is an
+        -- internal pseudo-zone number, so rebuilding it as '72011' would
+        -- produce a real municipio that is simply the WRONG one. Exactly
+        -- the Oklahoma silent-mis-resolution failure. The canonical state
+        -- is used only for the NAME lookup, which is evidence-based.
         LPAD(r.state_fips::text, 2, '0') || LPAD(r.cz_fips::text, 3, '0') AS raw5,
         etl.county_name_keys(btrim(COALESCE(r.cz_name,''))) AS namekeys,
         -- Zone key in the NWS file's STATE_ZONE form ('NM201'), so the
@@ -94,7 +118,7 @@ WITH parsed AS (
         -- NULL for marine pseudo-states (GULF OF MEXICO etc.) -- no
         -- zone-county file covers them, so nothing usable is lost.
         (SELECT s2.statecode FROM state s2
-          WHERE s2.statefips = LPAD(r.state_fips::text,2,'0'))
+          WHERE s2.statefips = COALESCE(ns.statefips, LPAD(r.state_fips::text,2,'0')))
           || LPAD(r.cz_fips::text,3,'0')                     AS zonekey,
         -- Build timestamps from the INTEGER parts, not begin_date_time:
         -- the text column carries a 2-digit year ('29-OCT-96'), ambiguous
@@ -140,6 +164,8 @@ WITH parsed AS (
         r.begin_lat, r.begin_lon,
         NULLIF(btrim(COALESCE(r.event_narrative,'')),'') AS evnarr
     FROM raw.storm_events r
+    LEFT JOIN noaa_state_crosswalk ns
+           ON ns.noaastatefips = LPAD(r.state_fips::text, 2, '0')
 ),
 resolved AS (
     SELECT p.*, COALESCE(x.canonicalfips, p.raw5) AS canon
