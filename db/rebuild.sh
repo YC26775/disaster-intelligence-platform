@@ -153,10 +153,19 @@ step "Building dimensions"
 psql_f "$SCRIPT_DIR/load/census_01_state.sql"       # state first
 psql_f "$SCRIPT_DIR/load/census_02_county.sql"      # then current counties
 psql_f "$SCRIPT_DIR/seeds/001_county_historical.sql"    # then retired split codes
+psql_f "$SCRIPT_DIR/seeds/005_county_territories.sql"   # then island-area counties
 psql_f "$SCRIPT_DIR/seeds/002_countyfipscrosswalk.sql"  # then crosswalk (FK -> county)
 psql_f "$SCRIPT_DIR/load/census_03_demographics.sql"    # then population
 psql_f "$SCRIPT_DIR/load/census_03b_pr.sql"            # then Puerto Rico
 psql_f "$SCRIPT_DIR/load/census_04_cleanup.sql"
+# Staging is scratch and must never outlive the run. This trap fires even if
+# a LATER step aborts, so a failed FEMA/NOAA load cannot leave 11 staging
+# tables sitting in public -- which is exactly what a hand-run load did.
+trap 'psql_c "DROP TABLE IF EXISTS staging_state_ansi, staging_state_geocodes,
+                staging_gazetteer_county, staging_co9910_raw, staging_pep_v2010,
+                staging_pep_v2020, staging_pep_v2025, staging_pr_9099_raw,
+                staging_pr_v2010, staging_pr_v2020, staging_pr_v2025 CASCADE;" \
+        >/dev/null 2>&1 || true' EXIT
 
 # --- fema -------------------------------------------------------------
 # If the source CSV is present, mirror it into raw (full replace) first;
@@ -270,6 +279,7 @@ trap 'rm -f "$VERIFY_LOG"' EXIT
 verify_one() { docker exec -i "$CONTAINER" psql -U "$DBUSER" -d "$DB" -f - < "$1"; }
 {
   verify_one "$SCRIPT_DIR/verify/census.sql"
+  verify_one "$SCRIPT_DIR/verify/pr.sql"
   if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
        "SELECT count(*) > 0 FROM femadisaster" | grep -q t; then
     verify_one "$SCRIPT_DIR/verify/fema.sql"

@@ -7,10 +7,10 @@
 \echo '=== 1. Row counts ==='
 SELECT 'state' AS tbl, count(*) AS actual, 57 AS expected,
        CASE WHEN count(*)=57 THEN 'PASS' ELSE 'FAIL' END AS result FROM state
-UNION ALL SELECT 'county (total)', count(*), 3234,
-       CASE WHEN count(*)=3234 THEN 'PASS' ELSE 'FAIL' END FROM county
-UNION ALL SELECT 'county (current)', count(*), 3222,
-       CASE WHEN count(*)=3222 THEN 'PASS' ELSE 'FAIL' END FROM county WHERE NOT ishistorical
+UNION ALL SELECT 'county (total)', count(*), 3247,
+       CASE WHEN count(*)=3247 THEN 'PASS' ELSE 'FAIL' END FROM county
+UNION ALL SELECT 'county (current)', count(*), 3235,
+       CASE WHEN count(*)=3235 THEN 'PASS' ELSE 'FAIL' END FROM county WHERE NOT ishistorical
 UNION ALL SELECT 'county (historical)', count(*), 12,
        CASE WHEN count(*)=12 THEN 'PASS' ELSE 'FAIL' END FROM county WHERE ishistorical
 UNION ALL SELECT 'countyfipscrosswalk', count(*), 5,
@@ -42,9 +42,13 @@ FROM countyfipscrosswalk WHERE substr(rawfips,1,2) <> substr(canonicalfips,1,2);
 SELECT 'fips prefix matches statecode' AS check, count(*) AS n,
        CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS result
 FROM county c JOIN state s ON s.statecode=c.statecode WHERE substr(c.fips,1,2) <> s.statefips
-UNION ALL SELECT 'current rows missing centroid', count(*),
+-- Scoped to Gazetteer-sourced rows. The 13 island-area county-equivalents
+-- (AS/GU/MP/VI) are hand-seeded because the Gazetteer excludes them, so
+-- they legitimately have no centroid.
+UNION ALL SELECT 'gazetteer rows missing centroid', count(*),
        CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END
 FROM county WHERE NOT ishistorical AND centroidlat IS NULL
+  AND statecode NOT IN ('AS','GU','MP','VI')
 UNION ALL SELECT 'duplicate (state, name) among current', count(*),
        CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END
 FROM (SELECT 1 FROM county WHERE NOT ishistorical
@@ -121,12 +125,35 @@ SELECT vintageyear, source, population FROM countydemographic
 WHERE fips='48201' AND vintageyear IN (1996,1999,2000,2009,2010,2019,2020,2025)
 ORDER BY vintageyear;
 
-\echo '=== 12. Every current county now has 2025 population (PR gap closed) ==='
+\echo '=== 12. Population coverage: 50 states + DC + PR complete ==='
+\echo '    The 13 island-area county-equivalents (AS/GU/MP/VI) are EXCLUDED'
+\echo '    by design: Census runs the Island Areas Censuses decennially only'
+\echo '    and conducts no ACS or PEP there, so no annual series exists.'
+\echo '    Per-capita is undefined for them -- surface that, do not hide it.'
 SELECT count(*) AS counties_with_no_population_in_2025,
        CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS result
 FROM county c
 LEFT JOIN countydemographic d ON d.fips=c.fips AND d.vintageyear=2025
-WHERE NOT c.ishistorical AND d.fips IS NULL;
+WHERE NOT c.ishistorical AND d.fips IS NULL
+  AND c.statecode NOT IN ('AS','GU','MP','VI');
+
+\echo '=== 12c. Island areas: counties present, population absent (expected) ==='
+SELECT c.statecode, count(*) AS county_equivalents,
+       count(d.fips) AS with_population,
+       CASE WHEN count(d.fips)=0 THEN 'PASS (per-capita unavailable, by design)'
+            ELSE 'INFO: population now exists -- update the docs' END AS result
+FROM county c
+LEFT JOIN countydemographic d ON d.fips=c.fips
+WHERE c.statecode IN ('AS','GU','MP','VI')
+GROUP BY 1 ORDER BY 1;
+
+\echo '=== 12b. NO staging tables left behind ==='
+\echo '    staging_* is scratch. Any survivor means a load aborted partway'
+\echo '    or was run by hand without census_04_cleanup.sql.'
+SELECT count(*) AS staging_tables_left,
+       COALESCE(string_agg(tablename, ', '), '(none)') AS which,
+       CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS result
+FROM pg_tables WHERE tablename LIKE 'staging%';
 
 \echo '=== 13. PUERTO RICO coverage (was zero rows in every year) ==='
 SELECT source, min(vintageyear) AS min_yr, max(vintageyear) AS max_yr,

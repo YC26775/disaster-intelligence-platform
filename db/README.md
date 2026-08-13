@@ -83,6 +83,7 @@ db/
     002_countyfipscrosswalk.sql      5 rename/merge code changes
     003_event_type.sql              NOAA label -> analytical category
     004_noaa_state_crosswalk.sql    4 NOAA territory state codes
+    005_county_territories.sql     13 island-area county-equivalents
   load/         source file -> table transforms, prefixed by dataset
     census_00_staging.sql .. census_04_cleanup.sql
     census_03b_pr.sql         Puerto Rico municipios (separate Census products)
@@ -92,7 +93,7 @@ db/
     noaa_01_facts.sql         raw -> curated facts, 4-tier county resolution
     noaa_02_zone_bridge.sql   NWS zone -> county attribution (the bridge)
   verify/       acceptance tests — every `result` column must read PASS
-    census.sql, fema.sql, noaa.sql
+    census.sql, pr.sql, fema.sql, noaa.sql
   rebuild.sh    orchestrates all of the above in FK-safe order
 ```
 
@@ -148,10 +149,10 @@ Expected row counts on success:
 | table | rows | | table | rows |
 | :-- | --: | :-- | :-- | --: |
 | `state` | 57 | | `raw.fema_declarations` | 70,088 |
-| `county` | 3,234 | | `femadisaster` | 5,214 |
-| `countyfipscrosswalk` | 5 | | `femacountydesignation` | 67,304 |
+| `county` | 3,247 | | `femadisaster` | 5,214 |
+| `countyfipscrosswalk` | 5 | | `femacountydesignation` | 67,570 |
 | `countydemographic` | 96,610 | | `femaareadesignation` | 1,598 |
-| `staging_*` | 0 | | `etl.reject_rows` (FEMA) | 349 |
+| `staging_*` | 0 | | `etl.reject_rows` (FEMA) | 83 |
 | `noaa_state_crosswalk` | 4 | | of which PR (`72*`) | 2,340 |
 | `raw.storm_events` (1996–2026) | 1,803,985 | | `storm_event` | 1,797,445 |
 | `storm_episode` | 397,177 | | `etl.reject_rows` (NOAA) | 110,674 |

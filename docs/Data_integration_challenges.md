@@ -443,3 +443,96 @@ for ever, so the quarantine would have permanently over-reported by 5,194. Both 
 now `DELETE FROM etl.reject_rows WHERE sourcesystem = ...` before rebuilding it — the reject
 table is derived like everything else downstream of `raw`, and must reflect the current
 loader rather than the union of every loader that ever ran.
+
+
+---
+
+# 5. Island areas and Freely Associated States
+
+## 5.1 The decision: US territories IN, sovereign nations OUT
+
+FEMA carries 349 designation rows for geography the `county` dimension did not have. They
+are not one problem but two, and they get opposite answers:
+
+| | status | Census geography | decision |
+| :-- | :-- | :-- | :-- |
+| **AS, GU, MP, VI** | U.S. territories | exists (decennial) | **LOAD** — 13 county-equivalents seeded |
+| **MH, FM, PW** | sovereign nations under Compacts of Free Association | none, ever | **OUT OF SCOPE** — quarantined by design |
+
+Marshall Islands, Micronesia and Palau are independent countries. They appear in FEMA
+because the Compacts make them eligible for U.S. disaster assistance, but they are not U.S.
+geography: no Census county, no FIPS in the Census hierarchy, no population series — and
+none will ever exist. Quarantining them is the correct permanent answer, not a gap.
+
+**Result: 266 of the 349 quarantined designations recovered** (AS 75, GU 22, MP 85, VI 84,
+across 98 disasters back to 1970). Remaining quarantine is 83 rows: MH 50, FM 27, and 6 CNMI
+aggregate rows (below).
+
+### Where the 13 codes came from
+
+No single machine-readable Census file lists island-area county-equivalents alongside the
+mainland, so they are hand-seeded like the historical counties and the FIPS crosswalk. They
+are corroborated by **two independent federal sources that agree exactly**: OpenFEMA
+`DisasterDeclarationsSummaries` and the NWS Zone-County Correlation file.
+
+### `69010` is deliberately NOT loaded
+
+FEMA also uses `69010` "Northern Mariana Islands (County-equivalent)". It is a
+**territory-wide aggregate**, not a county: it appears alongside all four real CNMI
+municipalities (`69085`, `69100`, `69110`, `69120`) in **every one** of its 6 disasters.
+Loading it as a county would double-count the territory, so it stays quarantined.
+
+## 5.2 Population: decennial only, so per-capita is undefined
+
+**Verified against the Census 2020 Island Areas data-products page:** the Island Areas
+Censuses run **decennially only** (2000/2010/2020), and *"Other surveys, such as the American
+Community Survey (ACS), are not conducted in the Island Areas."* There is no PEP annual
+series and no `co-est`-style file.
+
+So `countydemographic` has **zero rows for all 13** — a deliberate scope decision:
+
+* **Works normally:** event counts, declaration counts, damage totals, program flags,
+  time series, cross-territory comparison.
+* **Undefined:** anything per-capita.
+
+This is the right trade. Excluding the territories entirely would have lost 266 real FEMA
+designations covering 98 disasters; including them costs only one derived metric, and that
+metric can be *surfaced as unavailable* rather than silently returning a wrong or empty
+answer. The UI should show "per-capita not available for this area" rather than blank.
+
+**Future improvement:** load the three decennial counts (2000/2010/2020) as published
+figures. That would give exact per-capita in those three years with no modelling at all. It
+is deliberately not done yet — unlike PR, where two endpoints justified interpolation,
+stretching three points across 30 years would be a far weaker claim.
+
+## 5.3 What the FEMA dataset does and does NOT contain
+
+`DisasterDeclarationsSummaries` has **no dollar amounts**. That is not an omission — the
+dataset is the *declaration registry*: which disasters were declared, where, when, and which
+assistance **programs** were switched on (IH/IA/PA/HM). It records the administrative act,
+not the spending.
+
+FEMA publishes money in separate OpenFEMA datasets. The most directly useful is
+**`FemaWebDisasterSummaries`**, one row per `disasterNumber`:
+
+| field | meaning |
+| :-- | :-- |
+| `totalAmountIhpApproved` | Individuals & Households Program approved |
+| `totalAmountHaApproved` / `totalAmountOnaApproved` | Housing / Other Needs components |
+| `totalObligatedAmountPa` | Public Assistance obligated |
+| `totalObligatedAmountCatAb` / `CatC2g` | PA by category group |
+| `totalObligatedAmountHmgp` | Hazard Mitigation Grant Program |
+| `totalNumberIaApproved` | count of approved IA registrations |
+
+Verified live for Katrina (disaster 1603): IHP **$5,247,169,458**, PA obligated
+**$13,596,077,200**, HMGP **$1,683,539,046**, 737,609 IA approvals.
+
+Finer grain exists too — `PublicAssistanceFundedProjectsDetails` (per project, with county),
+`HousingAssistanceOwners`/`Renters` (per county per disaster),
+`IndividualsAndHouseholdsProgramValidRegistrations`.
+
+**Grain warning if this is loaded later:** `FemaWebDisasterSummaries` is per **disaster**,
+not per county. A disaster spanning 40 counties has ONE money figure. Attributing it to
+counties requires an allocation decision exactly like the NOAA zone bridge — and the same
+answer applies: put the weights in a bridge table, never duplicate the amount across
+counties, and assert that `SUM(amount × allocation)` equals `SUM(amount)`.
