@@ -531,8 +531,55 @@ Finer grain exists too — `PublicAssistanceFundedProjectsDetails` (per project,
 `HousingAssistanceOwners`/`Renters` (per county per disaster),
 `IndividualsAndHouseholdsProgramValidRegistrations`.
 
-**Grain warning if this is loaded later:** `FemaWebDisasterSummaries` is per **disaster**,
-not per county. A disaster spanning 40 counties has ONE money figure. Attributing it to
-counties requires an allocation decision exactly like the NOAA zone bridge — and the same
-answer applies: put the weights in a bridge table, never duplicate the amount across
-counties, and assert that `SUM(amount × allocation)` equals `SUM(amount)`.
+### If this is loaded later: two tiers, and NO allocation is needed for the useful one
+
+**Tier 1 — disaster-level totals (easy, ~1 hour).** `FemaWebDisasterSummaries`, 4,003 rows,
+one row per `disasterNumber`. Drops straight in as `femadisastercost(disasternumber PK, ...)`
+— a pure 1:1 extension of `FemaDisaster`, no new grain, no modelling. Enables federal dollars
+by disaster, by incident type, and over time.
+
+**Tier 2 — county-level federal dollars (medium, and NOT an allocation problem).**
+`PublicAssistanceFundedProjectsDetails` **v2** (847,001 rows) already publishes obligations at
+county grain: `disasterNumber`, `stateNumberCode` + `countyCode` (→ 5-digit FIPS),
+`federalShareObligated`, `totalObligated`, `projectAmount`, `mitigationAmount`. Verified live:
+project under disaster 4611, St. Charles Parish LA (`22` + `089`), $3,609 federal share.
+
+An earlier draft of this document said per-county dollars would need a weighted bridge like
+the NOAA zone fan-out. **That is wrong for Public Assistance** — FEMA publishes it per county,
+so it is a straight load subject to the usual FIPS discipline (LPAD, crosswalk resolution,
+code↔name agreement). A bridge would only be needed to push `FemaWebDisasterSummaries`
+*disaster* totals down to counties, which Tier 2 makes unnecessary for PA.
+
+### Coverage caveats (measured, not assumed)
+
+| | count |
+| :-- | --: |
+| disasters in `FemaDisaster` | 5,214 |
+| ... declared PA / IA | 4,981 / 1,356 |
+| rows in `FemaWebDisasterSummaries` | 4,003 |
+| ... with a PA obligated amount | 3,000 (60% of PA disasters) |
+| ... with an IHP approved amount | 615 (45% of IA disasters) |
+| disasters in NOAA's window (1996+) | 3,913 |
+
+Coverage is partial, mostly for older disasters that predate digitised financials, and
+obligations keep accruing for years (Katrina's row was still being refreshed in 2023). Any
+"total federal cost" figure must be labelled as *obligated to date*, not final.
+
+### Why FEMA money is NOT a better version of NOAA damage
+
+They measure different quantities, and the difference is the point:
+
+| | NOAA `PropertyDamageUSD` | FEMA obligations |
+| :-- | :-- | :-- |
+| measures | total economic loss to **everyone** | **federal share** of **eligible** costs |
+| includes | insured + uninsured, private + public | public infrastructure, debris, emergency measures (PA); capped household grants (IA) |
+| excludes | — | insured losses (FEMA is payer of last resort), most private loss |
+| coverage | all 1.8M events | only the 5,214 **declared** disasters |
+| grain | per event, per county | per disaster (PA projects: per county) |
+| timing | estimated at event time | accrues for years after |
+
+A $10B hurricane whose losses are mostly insured private property can yield modest federal
+obligations. That gap is **not error** — it is the distinction between what was lost and what
+the federal government paid for, and quantifying it (which counties absorb large physical
+damage without corresponding federal assistance) is one of the more defensible analytical
+questions this platform could answer.
