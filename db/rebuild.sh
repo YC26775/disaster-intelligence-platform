@@ -162,14 +162,27 @@ psql_f "$SCRIPT_DIR/seeds/002_countyfipscrosswalk.sql"  # then crosswalk (FK -> 
 psql_f "$SCRIPT_DIR/load/census_03_demographics.sql"    # then population
 psql_f "$SCRIPT_DIR/load/census_03b_pr.sql"            # then Puerto Rico
 psql_f "$SCRIPT_DIR/load/census_04_cleanup.sql"
-# Staging is scratch and must never outlive the run. This trap fires even if
-# a LATER step aborts, so a failed FEMA/NOAA load cannot leave 11 staging
+# Staging is scratch and must never outlive the run. This fires even if a
+# LATER step aborts, so a failed FEMA/NOAA load cannot leave 11 staging
 # tables sitting in public -- which is exactly what a hand-run load did.
-trap 'psql_c "DROP TABLE IF EXISTS staging_state_ansi, staging_state_geocodes,
+#
+# ONE cleanup function, installed ONCE. `trap ... EXIT` REPLACES any previous
+# EXIT trap rather than adding to it, so a second `trap` later in the file
+# would silently disable this one -- which is exactly what the verify block's
+# temp-log trap used to do. Everything that needs cleaning goes in here.
+# `|| true` on every line and `return 0` at the end: this runs during exit,
+# often already on a failure path, and a non-zero status from cleanup itself
+# would mask the real exit code under `set -e`.
+cleanup() {
+  psql_c "DROP TABLE IF EXISTS staging_state_ansi, staging_state_geocodes,
                 staging_gazetteer_county, staging_co9910_raw, staging_pep_v2010,
                 staging_pep_v2020, staging_pep_v2025, staging_pr_9099_raw,
                 staging_pr_v2010, staging_pr_v2020, staging_pr_v2025 CASCADE;" \
-        >/dev/null 2>&1 || true' EXIT
+        >/dev/null 2>&1 || true
+  rm -f "${VERIFY_LOG:-}" 2>/dev/null || true
+  return 0
+}
+trap cleanup EXIT
 
 # --- fema -------------------------------------------------------------
 # If the source CSV is present, mirror it into raw (full replace) first;
@@ -303,8 +316,9 @@ fi
 # rows; `ERROR:` catches a verify query that could not even run (a broken
 # assertion is untested, not passed).
 step "Verifying"
+# No `trap` here -- cleanup() above already removes VERIFY_LOG. Adding a
+# second EXIT trap would silently discard the staging cleanup.
 VERIFY_LOG="$(mktemp -t dip-verify.XXXXXX)"
-trap 'rm -f "$VERIFY_LOG"' EXIT
 
 verify_one() { docker exec -i "$CONTAINER" psql -U "$DBUSER" -d "$DB" -f - < "$1"; }
 {

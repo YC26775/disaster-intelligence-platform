@@ -7,11 +7,17 @@
 --
 -- Expected results (verified against the current raw table):
 --   femadisaster           5,214
---   femacountydesignation 67,304
+--   femacountydesignation 67,570
 --   femaareadesignation    1,598
---   reject_rows              349
---   reconciliation: 67,304 + 1,598 + 349 = 69,251;  70,088 - 69,251 = 837
+--   reject_rows               83
+--   reconciliation: 67,570 + 1,598 + 83 = 69,251;  70,088 - 69,251 = 837
 --                   = the sub-county rows absorbed by the county collapse
+--
+-- (An earlier revision of this header read 67,304 / 349. Seeding the 13
+-- island-area county-equivalents in seeds/005 turned 266 UNMAPPED_FIPS
+-- rejects into real county designations: 349 - 266 = 83 and
+-- 67,304 + 266 = 67,570. The 69,251 total is unchanged, which is the
+-- point -- rows moved between buckets, none were created or lost.)
 -- =====================================================================
 
 BEGIN;

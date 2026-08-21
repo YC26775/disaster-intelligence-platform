@@ -517,7 +517,7 @@ noticed instead of averaging into the noise.
 #### The books still close — on three terms
 
 ```
-attributed 1,660,788 + quarantined 89,181 + out-of-scope 51,373 = loaded 1,801,342
+attributed 1,660,974 + quarantined 89,181 + out-of-scope 51,373 = loaded 1,801,528
                                                                   unaccounted = 0
 ```
 

@@ -314,3 +314,73 @@ WHERE b.zoneresolution = 'renumbered'
           HAVING statecode = left(e.sourcezone,2)
              AND etl.zone_name_key(min(zonename)) = etl.zone_name_key(r.cz_name)
        ) t) <> 1;
+
+\echo '=== 28. PER-CAPITA COVERAGE -- the blind spots are a CLOSED, KNOWN set ==='
+\echo '    A county-attributed event whose county has no population for that'
+\echo '    year yields NULL per-capita. Test 14 uses an INNER JOIN and so'
+\echo '    cannot see these at all. Three causes exist and all three are'
+\echo '    disclosed in the design doc (Appendix A.3, Known gaps):'
+\echo '      A island areas  -- Census publishes no annual series (AS/GU/MP/VI)'
+\echo '      B CT 2020+      -- events use the 8 legacy counties, but from 2020'
+\echo '                         Census publishes only the 9 planning regions'
+\echo '      C pre-creation  -- the NWS zone file is PRESENT-DAY geography, so a'
+\echo '                         zone event predating a county attributes to it'
+\echo '                         (08014 Broomfield 2001, 02105 Hoonah-Angoon 2007)'
+\echo '    A is GU 302 + VI 179; AS and MP have counties but no events.'
+\echo '    This asserts the exact counts. It fails if the set GROWS -- which'
+\echo '    is the real risk: a new vintage or zone file silently widening the'
+\echo '    blind spot with nothing erroring.'
+WITH gap AS (
+    SELECT b.fips, c.statecode, c.ishistorical,
+           EXTRACT(YEAR FROM e.begindatetime)::int AS yr
+    FROM storm_event_county b
+    JOIN storm_event e ON e.eventid = b.eventid
+    JOIN county c      ON c.fips    = b.fips
+    LEFT JOIN countydemographic d
+           ON d.fips = b.fips
+          AND d.vintageyear = EXTRACT(YEAR FROM e.begindatetime)::int
+    WHERE d.fips IS NULL
+      AND EXTRACT(YEAR FROM e.begindatetime) BETWEEN 1996 AND 2025
+),
+cls AS (
+    SELECT CASE
+             WHEN statecode IN ('AS','GU','MP','VI')  THEN 'A island areas'
+             WHEN statecode = 'CT' AND ishistorical   THEN 'B CT legacy 2020+'
+             ELSE                                          'C pre-creation'
+           END AS gap_class,
+           count(DISTINCT fips) AS counties, min(yr) AS min_yr, max(yr) AS max_yr,
+           count(*) AS bridge_rows
+    FROM gap GROUP BY 1
+)
+SELECT gap_class, counties, min_yr, max_yr, bridge_rows,
+       CASE WHEN (gap_class,counties,bridge_rows) IN (
+                 ('A island areas',    4,  481),
+                 ('B CT legacy 2020+', 8, 1466),
+                 ('C pre-creation',    2,  151))
+            THEN 'PASS' ELSE 'FAIL' END AS result
+FROM cls ORDER BY gap_class;
+
+\echo '--- 28b. no FOURTH cause has appeared, and the total has not grown ---'
+SELECT count(*) FILTER (WHERE d.fips IS NULL) AS rows_without_population,
+       CASE WHEN count(*) FILTER (WHERE d.fips IS NULL) = 2098
+            THEN 'PASS' ELSE 'FAIL' END AS result
+FROM storm_event_county b
+JOIN storm_event e ON e.eventid = b.eventid
+LEFT JOIN countydemographic d
+       ON d.fips = b.fips AND d.vintageyear = EXTRACT(YEAR FROM e.begindatetime)::int
+WHERE EXTRACT(YEAR FROM e.begindatetime) BETWEEN 1996 AND 2025;
+
+\echo '=== 29. CONNECTICUT -- the two geographies never meet (structural) ==='
+\echo '    All CT events sit on the 8 legacy counties; the 9 planning regions'
+\echo '    receive none. WHERE NOT ishistorical therefore erases Connecticut'
+\echo '    from every ranking. Asserted so the day a town->region bridge lands'
+\echo '    and this stops being true, the build says so.'
+SELECT
+    count(DISTINCT b.eventid) FILTER (WHERE c.ishistorical)     AS events_on_legacy_counties,
+    count(DISTINCT b.eventid) FILTER (WHERE NOT c.ishistorical) AS events_on_planning_regions,
+    CASE WHEN count(DISTINCT b.eventid) FILTER (WHERE NOT c.ishistorical) = 0
+          AND count(DISTINCT b.eventid) FILTER (WHERE c.ishistorical) = 6542
+         THEN 'PASS' ELSE 'FAIL' END AS result
+FROM storm_event_county b
+JOIN county c ON c.fips = b.fips
+WHERE c.statecode = 'CT';

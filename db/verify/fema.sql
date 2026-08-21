@@ -121,3 +121,35 @@ SELECT count(DISTINCT a.disasternumber) AS county_invisible_disasters,
 FROM femaareadesignation a
 WHERE NOT EXISTS (SELECT 1 FROM femacountydesignation c
                    WHERE c.disasternumber = a.disasternumber);
+
+\echo '=== SOURCE DATA ERRORS: FEMA incident dates that run backwards ==='
+\echo '    Two different things, and only one is an error.'
+\echo '      end_before_begin (2)  -- unambiguously wrong: 2199, 2202,'
+\echo '                               both 1998 fire-management rows.'
+\echo '      declared_before_incident (15) -- MOSTLY CORRECT. FEMA issues'
+\echo '                               pre-landfall EM declarations 1-2 days'
+\echo '                               ahead of a hurricane/typhoon (3403,'
+\echo '                               3598, 3602, 3408). Only the large'
+\echo '                               leads look like typos: 1107 (-266d),'
+\echo '                               2311 (-120d), 2194 (-30d).'
+\echo '    Matters because NOAA and FEMA have NO row-level key and are'
+\echo '    correlated only at county x time-window grain, so a backwards'
+\echo '    window silently matches the wrong storms. Pinned, not fixed --'
+\echo '    the source is authoritative and we do not invent dates. Do NOT'
+\echo '    treat a negative declaration lead as invalid: that would drop'
+\echo '    real pre-landfall declarations. Fails if either count GROWS.'
+SELECT
+    count(*) FILTER (WHERE incidentenddate < incidentbegindate)   AS end_before_begin,
+    count(*) FILTER (WHERE declarationdate < incidentbegindate)   AS declared_before_incident,
+    CASE WHEN count(*) FILTER (WHERE incidentenddate < incidentbegindate) = 2
+          AND count(*) FILTER (WHERE declarationdate < incidentbegindate) = 15
+         THEN 'PASS' ELSE 'FAIL' END AS result
+FROM femadisaster;
+
+\echo '--- the affected disasters (informational; all are FM/fire or 1990s DR) ---'
+SELECT disasternumber, declarationtype, incidenttype, declarationdate,
+       incidentbegindate, incidentenddate,
+       (declarationdate - incidentbegindate) AS decl_lead_days
+FROM femadisaster
+WHERE incidentenddate < incidentbegindate OR declarationdate < incidentbegindate
+ORDER BY (declarationdate - incidentbegindate) LIMIT 20;

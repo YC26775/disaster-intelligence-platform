@@ -15,9 +15,29 @@ datasets/
   Census/relations/countydemographic/co-est00int-tot.csv
   Census/relations/countydemographic/co-est2020-alldata.csv
   Census/relations/countydemographic/co-est2025-alldata.csv
+  Census/relations/countydemographic/PR/pr-99-1.txt                  # REQUIRED
+  Census/relations/countydemographic/PR/prm-est00int-agesex-5yr.csv  # REQUIRED
+  Census/relations/countydemographic/PR/PRM-EST2020.csv              # REQUIRED
+  Census/relations/countydemographic/PR/cc-est2025-agesex-72.csv     # REQUIRED
   FEMA/DisasterDeclarationsSummaries.csv
+  FEMA/FemaWebDisasterSummaries.csv                        # optional (cost)
+  FEMA/PublicAssistanceFundedProjectsDetails.csv           # optional (cost), 277 MB
   NOAA/StormEvents_details-ftp_v1.0_dYYYY_cYYYYMMDD.csv    # one per year, 1996-present
+  NOAA/bp<DDmmmYY>.dbx                                     # optional (zone->county bridge)
 ```
+
+**Required vs optional.** The eleven files marked REQUIRED (the four Census relations, the
+four mainland demographic files and the four PR files) are checked by `rebuild.sh`'s `need()`
+guard — a missing one stops the run immediately with `MISSING SOURCE FILE`. The optional
+files degrade quietly instead, and the difference matters:
+
+| Missing | Consequence |
+| :-- | :-- |
+| `bp*.dbx` | **No zone→county bridge.** Zone events load but attribute to no county, so county-grain analytics silently lose ~600k events — entire categories (hurricanes, winter storms, heat) show zero. `rebuild.sh` prints `SKIPPING zone bridge`. |
+| either FEMA cost CSV | No `femadisastercost` / `femapa*obligation` tables. Both are needed; with one present the loader is skipped entirely, because it rebuilds all three tables in one transaction. |
+| `DisasterDeclarationsSummaries.csv` | Falls back to whatever is already in `raw.fema_declarations`. |
+
+A "successful" run that printed `SKIPPING` is not a complete database. Check the log.
 
 Download URLs are documented in [`../db/README.md`](../db/README.md#source-files).
 `scripts/download_datasets.sh` is intended to recreate this whole tree from scratch.
