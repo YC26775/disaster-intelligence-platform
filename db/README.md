@@ -80,6 +80,7 @@ db/
     005_noaa_state_crosswalk.sql  NOAA territory state codes (PR 99 -> 72)
     006_zone_resolution.sql   etl.zone_name_key(), storm_event_county.zoneresolution
     007_event_scope.sql       storm_event.ismarine (GENERATED -- marine = out of scope)
+    008_facts_fema_cost.sql   femadisastercost, femapacountyobligation, femapastateobligation
   seeds/        curated rows that have no source file (hand-researched, few, stable)
     001_county_historical.sql       12 retired split/regroup county codes
     002_countyfipscrosswalk.sql      5 rename/merge code changes
@@ -161,6 +162,14 @@ Expected row counts on success:
 | `event_type` | 66 | | `raw.nws_zone_county` | 4,875 |
 | `zone_county_crosswalk` | 4,807 | | `storm_event_county` | 1,791,471 |
 
+FEMA cost tables (optional — loaded only if both cost CSVs are present):
+
+| table | rows | | table | rows |
+| :-- | --: | :-- | :-- | --: |
+| `raw.fema_disaster_summaries` | 4,003 | | `femadisastercost` | 3,975 |
+| `raw.fema_pa_projects` | 847,001 | | `femapacountyobligation` | 26,401 |
+| `etl.reject_rows` (FEMA_PA) | 663 | | `femapastateobligation` | 2,326 |
+
 `zone_county_crosswalk` is 4,807 not 4,875: 27 rows are duplicate (state, zone, FIPS) triples
 collapsed by the loader (one row per disjoint polygon, differing only in centroid), and 41
 more carry FIPS in `64*`/`68*`/`70*` — Micronesia, the Marshall Islands and Palau, sovereign
@@ -216,6 +225,8 @@ download script.
 | `co-est2020-alldata.csv` | `Census/relations/countydemographic/` | [PEP vintage 2020](https://www2.census.gov/programs-surveys/popest/datasets/2010-2020/counties/totals/) |
 | `co-est2025-alldata.csv` | `Census/relations/countydemographic/` | [PEP vintage 2025](https://www2.census.gov/programs-surveys/popest/datasets/2020-2025/counties/totals/) |
 | `DisasterDeclarationsSummaries.csv` | `FEMA/` | [OpenFEMA v2](https://www.fema.gov/openfema-data-page/disaster-declarations-summaries-v2) |
+| `FemaWebDisasterSummaries.csv` | `FEMA/` | [OpenFEMA v1](https://www.fema.gov/openfema-data-page/fema-web-disaster-summaries-v1) — disaster-level dollars |
+| `PublicAssistanceFundedProjectsDetails.csv` | `FEMA/` | [OpenFEMA v2](https://www.fema.gov/openfema-data-page/public-assistance-funded-projects-details-v2) — county-level dollars, 277 MB |
 | `StormEvents_details-ftp_v1.0_dYYYY_*.csv` | `NOAA/` | [NOAA Storm Events bulk](https://www.ncei.noaa.gov/pub/data/swdi/stormevents/csvfiles/) |
 | `bp<DDmmmYY>.dbx` (zone→county) | `NOAA/` | [NWS Zone-County Correlation](https://www.weather.gov/gis/ZoneCounty) |
 
@@ -269,6 +280,23 @@ more defensive than the file formats suggest.
 - **Marine is scope, not failure**, so it is a column and not a `reject_rows` entry. Verify
   tests 21–24 hold the line, including that the retired `MARINE_NO_COUNTY` code never
   returns.
+- **⚠️ FEMA `county = 'Statewide'` rows carry a REAL county code, and it is a trap.** The code
+  is the *applicant's* address — for a state agency, the state capital (WV→Kanawha,
+  LA→East Baton Rouge, FL→Leon, NY→Albany, TX→Travis). Attributing on it would put
+  **$142 billion, ~half of all PA money, onto twenty capital counties** with nothing erroring.
+  The name outranks the code; those dollars live in `femapastateobligation`. Verify FC-4.
+- **⚠️ 52.9% of PA dollars are NOT county-attributable.** Any "federal dollars per county"
+  view is built on under half the money and must say so.
+- **⚠️ FEMA money can be NEGATIVE.** Deobligation is real — disaster 3428 (COVID-19) nets
+  −$23.5M. Render negatives as recoveries; never clamp to zero, which would break the
+  reconciliation against FEMA's own totals.
+- **FEMA obligations are "as of", never final** — they accrue for years. Always surface
+  `femadisastercost.sourcerefresh` alongside any figure.
+- **NEVER sum NOAA damage and FEMA obligations.** Total economic loss vs the federal share of
+  eligible costs; insured losses are in one and excluded from the other. The *gap* is the
+  interesting quantity, not the sum.
+- **Download all three FEMA CSVs together.** `DisasterDeclarationsSummaries` is the parent of
+  both cost files; if it is older, newer disasters quarantine as `COST_ORPHAN_DISASTER`.
 - **Puerto Rico ships in separate Census products** (`PR/` subfolder) and NOAA codes it as
   `STATE_FIPS = 99`, not 72 — see `noaa_state_crosswalk`. The county code is deliberately
   NOT remapped; only the state is, and only to feed the name lookup.

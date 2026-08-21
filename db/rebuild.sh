@@ -86,6 +86,7 @@ if [ "${1:-}" = "--drop" ]; then
   # CREATE TABLE IF NOT EXISTS would then skip recreating it.
   psql_c "DROP TABLE IF EXISTS storm_event_county, zone_county_crosswalk, noaa_state_crosswalk,
                                 storm_event, storm_episode, event_type,
+                                femapacountyobligation, femapastateobligation, femadisastercost,
                                 femacountydesignation, femaareadesignation, femadisaster,
                                 countydemographic, countyfipscrosswalk, county, state,
                                 etl.reject_rows CASCADE;"
@@ -101,6 +102,7 @@ psql_f "$SCRIPT_DIR/migrations/004_zone_bridge.sql"
 psql_f "$SCRIPT_DIR/migrations/005_noaa_state_crosswalk.sql"
 psql_f "$SCRIPT_DIR/migrations/006_zone_resolution.sql"
 psql_f "$SCRIPT_DIR/migrations/007_event_scope.sql"
+psql_f "$SCRIPT_DIR/migrations/008_facts_fema_cost.sql"
 
 # --- census: stage ----------------------------------------------------
 step "Staging Census sources"
@@ -186,6 +188,32 @@ if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
   psql_f "$SCRIPT_DIR/load/fema_01_facts.sql"
 else
   step "SKIPPING FEMA -- no source CSV and no raw.fema_declarations table"
+fi
+
+# --- fema cost --------------------------------------------------------
+# Federal dollars, from two MORE OpenFEMA files at two different grains.
+# Both are optional: the platform is fully functional without them, they
+# add money to what is otherwise a counts-and-damage database.
+#
+# Loaded only if BOTH landed, because fema_03_cost.sql rebuilds all three
+# curated tables in one transaction -- running it with one file missing
+# would silently empty that file's table rather than leave it alone.
+#
+# DOWNLOAD ALL THREE FEMA FILES TOGETHER. DisasterDeclarationsSummaries
+# is the parent of both; if it is older than these, newer disasters land
+# in the summaries with no femadisaster row to attach to and quarantine as
+# COST_ORPHAN_DISASTER (28 rows at the time of writing).
+FEMA_SUMMARY_CSV="$DATA_DIR/FEMA/FemaWebDisasterSummaries.csv"
+FEMA_PA_CSV="$DATA_DIR/FEMA/PublicAssistanceFundedProjectsDetails.csv"
+if [ -f "$FEMA_SUMMARY_CSV" ] && [ -f "$FEMA_PA_CSV" ]; then
+  step "Mirroring FEMA cost sources into raw"
+  psql_f "$SCRIPT_DIR/load/fema_02_raw_cost.sql"
+  copy_in "raw.fema_disaster_summaries FROM STDIN WITH (FORMAT csv, HEADER)" < "$FEMA_SUMMARY_CSV"
+  copy_in "raw.fema_pa_projects FROM STDIN WITH (FORMAT csv, HEADER)"        < "$FEMA_PA_CSV"
+  step "Loading FEMA cost facts"
+  psql_f "$SCRIPT_DIR/load/fema_03_cost.sql"
+else
+  step "SKIPPING FEMA cost -- need BOTH FemaWebDisasterSummaries.csv and PublicAssistanceFundedProjectsDetails.csv"
 fi
 
 # --- noaa -------------------------------------------------------------
@@ -285,6 +313,12 @@ verify_one() { docker exec -i "$CONTAINER" psql -U "$DBUSER" -d "$DB" -f - < "$1
   if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
        "SELECT count(*) > 0 FROM femadisaster" | grep -q t; then
     verify_one "$SCRIPT_DIR/verify/fema.sql"
+  fi
+  # cost tables are optional -- verify only if they were actually loaded
+  if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
+       "SELECT to_regclass('femadisastercost') IS NOT NULL
+               AND EXISTS (SELECT 1 FROM femadisastercost)" | grep -q t; then
+    verify_one "$SCRIPT_DIR/verify/fema_cost.sql"
   fi
   if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
        "SELECT count(*) > 0 FROM storm_event" | grep -q t; then

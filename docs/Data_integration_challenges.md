@@ -723,7 +723,160 @@ figures. That would give exact per-capita in those three years with no modelling
 is deliberately not done yet — unlike PR, where two endpoints justified interpolation,
 stretching three points across 30 years would be a far weaker claim.
 
-## 5.3 What the FEMA dataset does and does NOT contain
+## 5.3 Federal dollars — IMPLEMENTED
+
+`DisasterDeclarationsSummaries` has **no dollar amounts**. That is not an omission — it is
+the *declaration registry*: which disasters were declared, where, when, and which assistance
+**programs** were switched on. It records the administrative act, not the spending.
+
+Money lives in two further OpenFEMA files, both now loaded.
+
+### 5.3.1 Why this is not a duplicate of NOAA damage
+
+| | NOAA `PropertyDamageUSD` | FEMA obligations |
+| :-- | :-- | :-- |
+| measures | total economic loss to **everyone** | the **federal share** of **eligible** costs |
+| includes | insured + uninsured, private + public | public infrastructure, debris, emergency work (PA); capped household grants (IA) |
+| excludes | — | **insured losses** (FEMA is payer of last resort) and most private loss |
+| coverage | all 1.8M events | only **declared** disasters |
+| timing | estimated at event time | **accrues for years** afterwards |
+
+A $10B hurricane whose losses were mostly insured produces modest federal obligations. That
+gap is not an error — it is the difference between **what was lost** and **what the federal
+government paid for**. Quantifying it (*which counties absorb large physical damage without
+corresponding federal assistance*) is a question neither source can answer alone.
+
+⚠️ **Never sum the two, and never present one as validating the other.**
+
+### 5.3.2 Two files, two grains, neither a subset of the other
+
+| file | rows | grain | disasters covered |
+| :-- | --: | :-- | --: |
+| `FemaWebDisasterSummaries` | 4,003 | one per disaster, all programs | 3,000 with a PA total |
+| `PublicAssistanceFundedProjectsDetails` | 847,001 | one per **project**, carries county | 1,626 |
+
+The summaries reach back before the project system was digitised; the project file is the
+only source of **county grain**. Both are loaded.
+
+**The county file needs no allocation model.** Unlike the NOAA zone bridge — where a zone
+spans N counties and a weight must be invented — FEMA states the county on the project row.
+These are *reported* dollars, not modelled ones, so there is no bridge and no allocation
+column to disclose.
+
+### 5.3.3 ⚠️ The $142 billion trap
+
+**112,689 project rows carry `county = 'Statewide'` *and* a real, resolvable county code.**
+The code is not where the damage was — it is the **applicant's** address, and for a state
+agency that is the **capital**:
+
+| state | code | resolves to | capital |
+| :-- | :-- | :-- | :-- |
+| WV | 54039 | Kanawha County | Charleston |
+| LA | 22033 | East Baton Rouge Parish | Baton Rouge |
+| FL | 12073 | Leon County | Tallahassee |
+| NY | 36001 | Albany County | Albany |
+| TX | 48453 | Travis County | Austin |
+| PR | 72127 | San Juan Municipio | San Juan |
+
+Trusting the code would have attributed **$142,071,185,309 — about half of all PA money ever
+obligated — to roughly twenty capital counties.** Kanawha County WV would have appeared to
+receive billions in aid it never saw, and **nothing would have errored**: the codes resolve,
+the counties are real, every join succeeds.
+
+This is the Oklahoma silent-mis-resolution failure again, three orders of magnitude larger,
+and it is caught by the same rule used throughout this codebase:
+
+> **A code that resolves is necessary but not sufficient — the name has to corroborate it.**
+
+Here the name says `Statewide`, so the scope is the state whatever the code claims. Those
+dollars go to `femapastateobligation`, never to a county. Verify test **FC-4** recomputes the
+bucket straight from raw, independently of the loader, and asserts an exact match.
+
+### 5.3.4 Name corroboration: 4,379 false alarms, 612 real conflicts
+
+Of 4,991 apparent code↔name disagreements outside `Statewide`, **4,379 are pure formatting** —
+FEMA inverts the county name:
+
+```
+FEMA "Baltimore, City of"                 Census "Baltimore city"
+FEMA "San Francisco, City and County of"  Census "San Francisco County"
+```
+
+Splitting at the comma before comparing fixes all of them. The remaining **612 are genuine
+FEMA errors** — `Frederick County` carrying Cambria County's code, `Fulton County` carrying
+Denton County's — and are quarantined as `PA_NAME_CODE_MISMATCH` rather than attributed.
+
+### 5.3.5 State FIPS: the abbreviation beats the number
+
+`stateNumberCode` is not trustworthy — 828 Northern Marianas rows carry **`1001`**, which is
+not a FIPS at all, and 55 rows carry `0`. `stateAbbreviation` is populated and correct on
+every one of them, so the loader resolves the state through `state.statecode` and falls back
+to the numeric code. One lookup fixes both defects with no hand-maintained exception list.
+
+`countyCode` also arrives **without leading zeros** (`'9'`, `'89'`, `'145'`; California is
+`'6'`). `LPAD` happens in the transform, never in the landing table — padding at load time
+would quietly edit the source. Same trap as the NOAA `state_fips` bug.
+
+### 5.3.6 ⚠️ Three disclosures that will mislead if omitted
+
+**1. More than half of PA money is not county-attributable.**
+
+| scope | dollars | share |
+| :-- | --: | --: |
+| county | $133,429,025,260 | 47.1% |
+| **state (Statewide + no county code)** | **$150,138,477,394** | **52.9%** |
+
+A "federal dollars per county" ranking is built on **under half** the money. It must say so.
+
+**2. Obligations are "as of", never final.** They accrue for years — Katrina's row was still
+being refreshed in 2026. `femadisastercost.sourcerefresh` is a **disclosure column**, not
+metadata: every figure means *obligated as of that date*.
+
+**3. Deobligation makes negatives real.** FEMA reverses money after audit or closeout.
+Disaster 3428 (COVID-19) nets **−$23,499,530.30** at PA level; 3,725 project rows carry a
+negative `totalObligated`, −$515M in all, the largest single reversal −$372,687,108.
+
+A first version of `femadisastercost` asserted `>= 0` and failed instantly on disaster 3428.
+The constraint was wrong, not the data. **A UI must render negatives as recoveries, not
+suppress them as errors and not clamp them to zero** — clamping would break reconciliation
+against FEMA's own published totals.
+
+### 5.3.7 The two files disagree — quantified, and it is not staleness
+
+Both carry the same `lastRefresh`, so this is not a vintage gap. Over the 1,782 disasters in
+both:
+
+| | |
+| :-- | --: |
+| agree exactly | 1,050 |
+| summary higher than projects | **721** |
+| projects higher than summary | 11 |
+| total shortfall | **$752,672,211** |
+
+The project file simply does not break out every obligation. **County figures are a slight
+undercount of the disaster-level total, by construction.** Use disaster-level totals for
+"how much did this disaster cost", and county figures only for *relative* geographic
+distribution.
+
+### 5.3.8 Accounting
+
+Every project row and every dollar is placed or quarantined:
+
+```
+847,001 rows  = 714,551 county + 131,815 state + 635 quarantined      unaccounted = 0
+$283,685,953,602 = $133,429,025,260 + $150,138,477,394 + $118,450,948  difference = $0
+```
+
+| reason code | rows | meaning |
+| :-- | --: | :-- |
+| `PA_NAME_CODE_MISMATCH` | 612 | FEMA names one county, codes another |
+| `COST_ORPHAN_DISASTER` | 28 | summary row for a disaster absent from the declarations file — **file-vintage mismatch; download all three FEMA files together** |
+| `PA_UNMAPPED_FIPS` | 23 | state+county built a code that is not a county |
+
+---
+
+## 5.3.9 Reference: what `FemaWebDisasterSummaries` contains
+
 
 `DisasterDeclarationsSummaries` has **no dollar amounts**. That is not an omission — the
 dataset is the *declaration registry*: which disasters were declared, where, when, and which
