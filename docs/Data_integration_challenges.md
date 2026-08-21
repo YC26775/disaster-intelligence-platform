@@ -4,6 +4,48 @@ You cannot just pad the state and county codes with zeros, merge them, and use t
 # 2. The NOAA ↔ FEMA "Missing Link"
 There is no ID that connects a specific NOAA weather event to a FEMA disaster declaration. Furthermore, they measure different things: NOAA records a physical weather event (a storm hitting a town), while FEMA records a political/administrative act (a governor requesting federal money for a region). You cannot do a row-to-row join between storm_events and fema_declarations.
 
+# 2.5 FEMA's grain is sub-county, not county — RESOLVED
+
+FEMA's raw file does **not** have one row per disaster per county. It has one row per
+**designated area**, and an area is frequently *inside* a county: townships, plantations,
+and unorganised survey tracts like `T11 R15 WELS`.
+
+```
+Disaster 4522, Aroostook County ME  ->  111 separate designated-area rows
+```
+
+971 rows across 130 `(disaster, county)` pairs fan in this way. The consequence was that
+`COUNT(*)` over designations was **not** a count of counties designated, and any per-county
+rollup that forgot to `DISTINCT` would silently overstate — worst case by 111×.
+
+**Resolution** (design-doc corrections #8 and #9, `migrations/002_facts_fema.sql`):
+`femacountydesignation` is regrained to **one row per disaster × county**, with
+`PRIMARY KEY (disasternumber, fips)` and the surrogate `DesignationID` dropped. The loader
+collapses sub-county rows to their county and ORs the program flags.
+
+This is why the natural key was made the PK rather than a surrogate: it turns the grain from
+a sentence in a document into a constraint the database enforces. **`COUNT(*)` now *is*
+counties-designated, by construction — the miscount is not merely avoided, it is
+unrepresentable.**
+
+**On the related worry that `FemaDisaster`'s PK "will break when a disaster crosses several
+counties":** it does not, and it should not change. One row per disaster is the correct grain
+for disaster-level attributes; the many-counties relationship lives in the child table. That
+separation *is* the fix. Verified on live data:
+
+| | |
+| :-- | --: |
+| disasters (`femadisaster`) | 5,214 |
+| disasters spanning >1 county | 3,162 |
+| max counties in one disaster | 254 (statewide TX) |
+| duplicate `(disaster, county)` pairs | **0** |
+
+⚠️ **One caveat replaces the old one.** 591 of 5,214 disasters have **only** statewide or
+tribal area rows and no county rows, so they are invisible to any join through
+`femacountydesignation`. That is correct — they have no county — but a "disasters per county"
+view must disclose it rather than let a reader assume full coverage.
+`verify/fema.sql` reports all of the above.
+
 # 3. NOAA Zone-to-County Crosswalk
 A Zone FIPS code and a County FIPS code are completely different systems. If a Blizzard happens in "Zone 015" and you try to map that directly to your Census county data, you will accidentally assign that blizzard to whatever random county happens to have the FIPS code 015. It will corrupt your data.
 
@@ -313,19 +355,195 @@ can detect that. It is disclosed, not hidden: every bridge row carries
 zone-derived figure can state which snapshot produced it — and a future historical zone file
 can be loaded and the difference measured.
 
-### Quarantine reasons (attribution failures, not load failures)
+### 1.5.1 Notation, not disagreement: the over-quarantine defect — FIXED
+
+The corroboration gate above is correct in principle but was comparing **raw text**, and the
+two agencies write the same zone name differently:
+
+```
+CO034  NOAA:  S & SE GRAND / W CENTRAL & SW BOULDER / GILPIN / ...
+        NWS:  South and Southeast Grand/West Central and Southwest Boulder/Gilpin/...
+```
+
+Identical zone. Pure notation. The gate saw a disagreement and quarantined **2,849 events**
+on that one zone alone. A separate defect had the same flavour: NWS sometimes **renumbers**
+a zone while keeping its name, so the zone key vanished from the file and the events
+quarantined as `ZONE_UNMAPPED` even though the zone still exists under a new number.
+
+**Fix:** `etl.zone_name_key()` (migration `006_zone_resolution.sql`) expands the directional
+abbreviations before comparing, and the gate became **three tiers**, each recorded in
+`storm_event_county.zoneresolution`:
+
+| tier | rule | evidence | events |
+| :-- | :-- | :-- | --: |
+| `direct` | zone number found, raw names agree (exact or 8-char prefix) | strongest — unchanged original rule | 577,844 |
+| `normalized` | zone number found, names agree after abbreviation expansion | same strength, just not defeated by notation | 3,552 |
+| `renumbered` | zone number **absent**, name maps to exactly **one** zone in that state | weaker — name is the only evidence, so labelled apart | 15,118 |
+
+**Result: 18,670 events recovered.** Land-only county coverage went **93.83% → 94.90%**.
+
+`zoneresolution` exists so this is opt-out: an analysis that wants only direct evidence can
+filter `zoneresolution <> 'renumbered'` without losing the ability to see what it excluded.
+
+#### Rules that were measured and DELIBERATELY REJECTED
+
+This is the important half. Two looser rules would have recovered far more and were **not**
+adopted:
+
+| rejected rule | extra events | why not |
+| :-- | --: | :-- |
+| substring containment | **+8,871** | `Boulder` is contained in `Boulder and Jefferson`. Every zone **split** would pass while the county set genuinely changed — precisely the silent mis-attribution the gate exists to prevent. |
+| prefix-8 on *expanded* names | +17 | Expansion makes many names begin `NORTHEAST…`/`SOUTH…`, so an 8-char prefix starts colliding. Strictly worse than the raw-text prefix rule already in use, for no real gain. |
+
+The normaliser changes **how the same name is spelled**, never **how much difference counts
+as a match**. That distinction is the whole safety argument.
+
+#### The uniqueness guard on `renumbered`
+
+Tier C requires the name to match **exactly one** zone (`= 1`, not `>= 1`). Two names in the
+current NWS file are shared by two zones — ID `Caribou Range` (063 and 075) and PA `Bucks`
+(105 and 106), both genuine NWS splits — and both are **excluded rather than guessed at**.
+
+Critically, those collisions are a property of the **source**, not of normalisation: both
+pairs are already byte-identical before `etl.zone_name_key()` touches them. Verified across
+all ~4,000 zones in the file, normalisation collapses **zero** additional pairs. Verify tests
+26 and 27 assert both facts, so a future edit to the normaliser that started merging distinct
+zones would fail the build rather than quietly mis-attribute events.
+
+### 1.5.2 Complete accounting: scope vs. failure
 
 The event itself always loads into `storm_event` with `FIPS NULL`; only the county
 attribution fails. These are excluded from verify test 1's load reconciliation.
 
 | reason | meaning |
 | :-- | :-- |
-| `ZONE_UNMAPPED` | zone key absent from the current NWS file (retired zone) |
-| `ZONE_NAME_MISMATCH` | zone present but NOAA's name disagrees — possible redraw/reuse |
+| `ZONE_UNMAPPED` | zone key absent from the current NWS file **and** the name did not uniquely identify a successor zone |
+| `ZONE_NAME_MISMATCH` | zone present but NOAA's name disagrees **even after normalisation** — possible redraw/reuse |
 
-Marine rows (`SourceCZType='M'`, and `'Z'` rows under NOAA pseudo-states like
-`GULF OF MEXICO`) are **not** quarantined: a marine zone has no county by nature, so there
-is no failure to report.
+**The defect this fixed.** Marine rows used to be written nowhere at all — correctly absent
+from the bridge, and correctly absent from quarantine. The reasoning was sound ("no failure
+to report") but the consequence was not: an auditor reconciling `storm_event` against
+`storm_event_county` found **51,373 events unaccounted for and no record saying why**.
+By inspection they were indistinguishable from rows that had silently gone missing.
+*Absence of a row is not evidence of a decision.*
+
+#### The first fix was wrong: `MARINE_NO_COUNTY` — RETIRED
+
+The first attempt wrote a `MARINE_NO_COUNTY` row into `etl.reject_rows`. It closed the books,
+and it was the wrong instrument. The rule it violated:
+
+> `etl.reject_rows` exists to preserve what would otherwise be **lost** — the payload of a
+> row that never loaded, or the verdict of a process that cannot be re-derived from the
+> surviving data.
+
+Marine-ness is neither. Those events loaded **completely**, and "is it marine" is a one-line
+predicate over two columns already on the row. So the 51,373 quarantine rows carried **zero
+information not already in the database**, and cost:
+
+| | |
+| :-- | --: |
+| duplicated JSONB payload | **78 MB** |
+| growth, for ever | **~3,000 rows / ~4.6 MB per year** |
+| share of `reject_rows` after the change | **largest single reason code** |
+
+That last row is the real damage. It made "correct by nature" the biggest entry in a table
+whose name means *something went wrong*, so any honest reading of the failure rate
+overstated it roughly **3×**, and every consumer had to learn an exception.
+
+**The distinction to hold on to:**
+
+> **Scope** is a property of the fact → **a column on the fact.**
+> **Failure** is a verdict about a process → **a row in the quarantine.**
+
+Conflating them makes the quarantine grow without bound with rows that were never in
+question. This matters more as data accumulates, not less: marine events arrive at roughly
+3,000/year and every one of them is fine.
+
+#### The right fix: `storm_event.ismarine`
+
+Migration `007_event_scope.sql` adds a **`GENERATED ALWAYS ... STORED`** column:
+
+```sql
+ismarine BOOLEAN GENERATED ALWAYS AS (
+    sourcecztype = 'M' OR (sourcecztype = 'Z' AND sourcezone IS NULL)
+) STORED
+```
+
+Generated, not loader-filled: the value is a function of the row, so the database computes it
+rather than trusting every future writer to remember. It cannot drift and cannot be forgotten
+by a new loader.
+
+**Why a column rather than leaving the predicate to callers** — the second clause is genuinely
+non-obvious, and getting it wrong silently puts the Gulf of Mexico in a county ranking:
+
+- `CZ_TYPE='M'` — explicitly marine (7,513)
+- `CZ_TYPE='Z'` under a marine pseudo-state — `GULF OF MEXICO`, `ATLANTIC NORTH`,
+  `LAKE MICHIGAN`, … (43,860). These look like ordinary forecast zones and are **the larger
+  group by nearly 6:1.**
+
+`sourcezone` is built from the state lookup, so it is NULL precisely when the "state" is a
+marine pseudo-code. **Verified: zero `CZ_TYPE='Z'` rows with a NULL `sourcezone` belong to a
+real state** — verify test 24 guards it, because if a real state ever failed to build a zone
+key its events would silently vanish from county analysis as "open water".
+
+County-grain analysis filters `WHERE NOT ismarine`. Marine events keep counting toward
+national damage and casualty totals, which is correct — they are real events, just not
+county-attributable.
+
+#### The two clauses need different standards of proof
+
+`ismarine` is an OR of a **declaration** and an **inference**, and conflating them produced a
+false alarm the first time the guard ran:
+
+| clause | kind | how it is verified |
+| :-- | :-- | :-- |
+| `sourcecztype = 'M'` | NOAA **declares** the event marine | taken at face value by design |
+| `sourcecztype='Z' AND sourcezone IS NULL` | **we infer** marine from a failed state lookup | verify test 24 — a bug *in our code* would surface here |
+
+Test 24 guards the inference only. Applying a "does the state name resolve?" check to the
+declaration is testing the wrong thing — and it flagged exactly one row:
+
+```
+event 5269674 · 2001 Waterspout · CZ_TYPE=M · state FLORIDA, cz_fips 113 -> 12113 Santa Rosa
+```
+
+**7,512 of 7,513 `'M'` rows use a marine pseudo-state; this one does not.** It is a NOAA
+filing error, not ours, and it is inert — no damage, no injuries, no deaths — so no total
+moves whether it is counted or not. It keeps `FIPS NULL` because migration `003` forbids a
+non-`'C'` row from carrying a county, and that rule is worth more than one row. Verify test
+**24b** prints it every run, without failing, so a future NOAA file that adds more gets
+noticed instead of averaging into the noise.
+
+#### The books still close — on three terms
+
+```
+attributed 1,660,788 + quarantined 89,181 + out-of-scope 51,373 = loaded 1,801,342
+                                                                  unaccounted = 0
+```
+
+The third term is **counted by predicate, not stored**. The audit property is identical and
+nothing accumulates. Verify test 21 asserts the identity; test 22 asserts no event is *both*
+attributed and quarantined (which is what stops a stale reject from making 21 balance by
+cancelling its own double-count); test 23 asserts `MARINE_NO_COUNTY` never comes back.
+
+### 1.5.3 What is left, and why it is not fixable here
+
+| bucket | events | recoverable? |
+| :-- | --: | :-- |
+| `ZONE_UNMAPPED` | 64,424 | **No.** Zone retired with no successor in the file. |
+| `ZONE_NAME_MISMATCH` | 24,757 | **No** — not safely. Genuine redraws: `MT043` was "Potomac / Seeley Lake Region", the file now calls it "Blackfoot Region". Different place, same number. |
+
+Sample of what correctly stays quarantined:
+
+```
+MT043  NOAA: POTOMAC / SEELEY LAKE REGION       NWS: Blackfoot Region
+NV003  NOAA: S WASHOE/STOREY/E CARSON CITY/...  NWS: Greater Reno-Carson City-Minden Area
+```
+
+These are the vintage problem in its irreducible form. The residual is bounded by **NWS
+publishing only a current snapshot with no archive** — not by anything in this loader. If a
+historical zone file is ever located, `crosswalkvintage` and the effective-dating upgrade
+path described above are how it gets used.
 
 ## 2. Clean and Route the Fact Tables:
 Process your storm_events and fema_declarations tables independently.Read the raw cz_fips / fips_county_code from both.Look up the code in your dim_county crosswalk to assign the stable canonical_county_id.~~Crucial for NOAA: Filter out cz_type = 'Z' (Forecast Zones) and only keep cz_type = 'C' (Counties) so you are comparing apples to apples. If you leave Zones in, your county rankings will be severely skewed.~~

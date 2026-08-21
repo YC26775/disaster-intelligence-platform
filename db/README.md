@@ -78,6 +78,8 @@ db/
     003_facts_noaa.sql        event_type, storm_episode, storm_event, etl.county_name_keys()
     004_zone_bridge.sql       zone_county_crosswalk, storm_event_county, storm_event.sourcezone
     005_noaa_state_crosswalk.sql  NOAA territory state codes (PR 99 -> 72)
+    006_zone_resolution.sql   etl.zone_name_key(), storm_event_county.zoneresolution
+    007_event_scope.sql       storm_event.ismarine (GENERATED -- marine = out of scope)
   seeds/        curated rows that have no source file (hand-researched, few, stable)
     001_county_historical.sql       12 retired split/regroup county codes
     002_countyfipscrosswalk.sql      5 rename/merge code changes
@@ -154,16 +156,48 @@ Expected row counts on success:
 | `countydemographic` | 96,610 | | `femaareadesignation` | 1,598 |
 | `staging_*` | 0 | | `etl.reject_rows` (FEMA) | 83 |
 | `noaa_state_crosswalk` | 4 | | of which PR (`72*`) | 2,340 |
-| `raw.storm_events` (1996–2026) | 1,803,985 | | `storm_event` | 1,797,445 |
-| `storm_episode` | 397,177 | | `etl.reject_rows` (NOAA) | 110,674 |
+| `raw.storm_events` (1996–2026) | 1,803,985 | | `storm_event` | 1,801,342 |
+| `storm_episode` | 397,177 | | `etl.reject_rows` (NOAA) | 143,247 |
 | `event_type` | 66 | | `raw.nws_zone_county` | 4,875 |
-| `zone_county_crosswalk` | 4,791 | | `storm_event_county` | 1,753,092 |
+| `zone_county_crosswalk` | 4,807 | | `storm_event_county` | 1,791,471 |
 
-`zone_county_crosswalk` is 4,791 not 4,875: 57 rows are territory FIPS with no county, and
-27 more are duplicate (state, zone, FIPS) triples collapsed by the loader.
-`storm_event_county` holds **1,753,092 rows** — more rows than events because a zone event
-fans out to every county its zone overlaps. `countydemographic` includes **2,340 Puerto Rico
-rows**, of which **234 are interpolated** (`source = 'PR-99-1-INT'`, 1996-1998).
+`zone_county_crosswalk` is 4,807 not 4,875: 27 rows are duplicate (state, zone, FIPS) triples
+collapsed by the loader (one row per disjoint polygon, differing only in centroid), and 41
+more carry FIPS in `64*`/`68*`/`70*` — Micronesia, the Marshall Islands and Palau, sovereign
+nations that are out of scope by design and have no `county` row to reference.
+
+`storm_event_county` holds **1,791,471 rows** for **1,660,788 distinct events** — more rows
+than events because a zone event fans out to every county its zone overlaps.
+`countydemographic` includes **2,340 Puerto Rico rows**, of which **234 are interpolated**
+(`source = 'PR-99-1-INT'`, 1996-1998).
+
+### Reading `etl.reject_rows` correctly
+
+| reason | rows | what it means |
+| :-- | --: | :-- |
+| `ZONE_UNMAPPED` | 64,424 | attribution failure — zone retired, no successor in the NWS file |
+| `ZONE_NAME_MISMATCH` | 24,757 | attribution failure — zone number redrawn or reused |
+| `UNMAPPED_FIPS` | 2,604 | **load** failure — row is not in `storm_event` |
+| `UNPARSEABLE_DAMAGE` | 50 | attribution failure — event loaded, damage NULL |
+| `NAME_CODE_MISMATCH` | 39 | **load** failure — row is not in `storm_event` |
+
+Only `UNMAPPED_FIPS` and `NAME_CODE_MISMATCH` mean a row failed to load; the rest loaded
+fine and failed one facet.
+
+**Marine events are NOT in here.** They are out of **scope**, not failures — see
+`storm_event.ismarine`. The books close on three terms:
+
+```
+attributed 1,660,788 + quarantined 89,181 + out-of-scope 51,373 = loaded 1,801,342
+                                                                  unaccounted = 0
+```
+
+> **Design rule.** `reject_rows` holds only what would otherwise be **lost** — an unloaded
+> row's payload, or a verdict that cannot be re-derived. Anything derivable from the fact
+> itself belongs as a **column on the fact**. Marine was briefly quarantined as
+> `MARINE_NO_COUNTY`; it added 78 MB of duplicated payload conveying nothing, grew ~3,000
+> rows a year, and made "correct by nature" the largest entry in the table. Retired in
+> migration `007`. **Scope → column. Failure → quarantine.**
 
 ## Source files
 
@@ -217,6 +251,24 @@ more defensive than the file formats suggest.
   disjoint polygons gets one row per polygon, differing only in centroid. The loader
   `GROUP BY`s them; without that, `ON CONFLICT DO UPDATE` errors on the repeated key.
 - **Zone names run to 131 characters**, so `zonename` is `VARCHAR(200)`.
+- **NOAA and NWS spell the same zone name differently** — `S & SE GRAND` vs
+  `South and Southeast Grand`. `etl.zone_name_key()` expands the abbreviations before the
+  corroboration check; without it, ~3,500 live zones read as disagreements and quarantine.
+  It normalises **spelling only**. Loosening it to substring matching would rescue ~8,900
+  more events and silently mis-attribute every zone **split** (`Boulder` ⊂ `Boulder and
+  Jefferson`) — measured and rejected; see migration `006`.
+- **`storm_event_county.zoneresolution` records how the zone key was resolved** — `NULL`
+  (county-coded), `'direct'`, `'normalized'`, or `'renumbered'`. `'renumbered'` re-keys an
+  event onto a zone that carries its name under a new number, so it rests on the name alone.
+  An analysis wanting only direct evidence filters `zoneresolution <> 'renumbered'`.
+- **County-grain analysis must filter `WHERE NOT storm_event.ismarine`.** 51,373 events are
+  over open water and can never have a county. The predicate is non-obvious — `cz_type='M'`
+  alone misses the *larger* group, 43,860 `cz_type='Z'` rows under marine pseudo-states like
+  `GULF OF MEXICO` — so it is materialised once as a `GENERATED` column rather than left to
+  each caller. Marine events still count toward national damage and casualty totals.
+- **Marine is scope, not failure**, so it is a column and not a `reject_rows` entry. Verify
+  tests 21–24 hold the line, including that the retired `MARINE_NO_COUNTY` code never
+  returns.
 - **Puerto Rico ships in separate Census products** (`PR/` subfolder) and NOAA codes it as
   `STATE_FIPS = 99`, not 72 — see `noaa_state_crosswalk`. The county code is deliberately
   NOT remapped; only the state is, and only to feed the name lookup.

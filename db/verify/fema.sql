@@ -80,3 +80,44 @@ SELECT count(*) AS pairs_where_flags_were_ord, 48 AS expected,
        CASE WHEN count(*)=48 THEN 'PASS' ELSE 'FAIL' END AS result
 FROM (SELECT disaster_number, canon FROM r
       GROUP BY 1,2 HAVING count(DISTINCT combo) > 1) t;
+
+\echo '=== GRAIN: (disaster, county) is unique -- sub-county fan-in fully collapsed ==='
+\echo '    FEMA designates townships, plantations and "T11 R15 WELS" inside a'
+\echo '    county; disaster 4522 names 111 separate areas inside Aroostook ME.'
+\echo '    Before the regrain, a naive COUNT(*) of designations was NOT a count'
+\echo '    of counties. The PK now makes that impossible rather than merely'
+\echo '    unlikely, so COUNT(*) IS counties-designated by construction.'
+SELECT (SELECT count(*) FROM (SELECT disasternumber, fips FROM femacountydesignation
+                              GROUP BY 1,2 HAVING count(*)>1) t)              AS duplicate_pairs,
+       (SELECT count(*) FROM raw.fema_declarations
+         WHERE disaster_number=4522 AND fips_state_code='23'
+           AND fips_county_code='003')                                        AS aroostook_raw_rows,
+       (SELECT count(*) FROM femacountydesignation
+         WHERE disasternumber=4522 AND fips='23003')                          AS aroostook_curated_rows,
+       CASE WHEN (SELECT count(*) FROM (SELECT disasternumber, fips
+                                        FROM femacountydesignation
+                                        GROUP BY 1,2 HAVING count(*)>1) t) = 0
+             AND (SELECT count(*) FROM femacountydesignation
+                   WHERE disasternumber=4522 AND fips='23003') = 1
+            THEN 'PASS' ELSE 'FAIL' END AS result;
+
+\echo '=== GRAIN: FemaDisaster stays one row per disaster (many counties live in the child) ==='
+SELECT (SELECT count(*) FROM femadisaster)                                     AS disasters,
+       (SELECT count(*) FROM (SELECT disasternumber FROM femacountydesignation
+                              GROUP BY 1 HAVING count(DISTINCT fips)>1) t)     AS multi_county_disasters,
+       (SELECT max(n) FROM (SELECT count(DISTINCT fips) n FROM femacountydesignation
+                            GROUP BY disasternumber) t)                        AS max_counties_one_disaster,
+       CASE WHEN (SELECT count(*) FROM femadisaster)
+                 = (SELECT count(DISTINCT disasternumber) FROM femadisaster)
+            THEN 'PASS' ELSE 'FAIL' END AS result;
+
+\echo '=== DISCLOSURE: disasters a county-grain rollup cannot see (informational) ==='
+\echo '    These have ONLY statewide/tribal area rows and no county rows, so'
+\echo '    they are absent from any join through FemaCountyDesignation. That is'
+\echo '    correct -- they have no county -- but a "disasters per county" view'
+\echo '    must say so rather than let the reader assume full coverage.'
+SELECT count(DISTINCT a.disasternumber) AS county_invisible_disasters,
+       (SELECT count(*) FROM femadisaster) AS total_disasters
+FROM femaareadesignation a
+WHERE NOT EXISTS (SELECT 1 FROM femacountydesignation c
+                   WHERE c.disasternumber = a.disasternumber);

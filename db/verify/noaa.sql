@@ -48,6 +48,8 @@ SELECT noaalabel FROM event_type WHERE normalizedcategory='Unclassified' ORDER B
 \echo '=== 6. Quarantine breakdown -- only known categories ==='
 \echo '    LOAD failures: UNMAPPED_FIPS, NAME_CODE_MISMATCH (row not in storm_event)'
 \echo '    ATTRIBUTION failures: UNPARSEABLE_DAMAGE, ZONE_* (row loaded, one facet failed)'
+\echo '    Marine events are NOT here -- open water is out of SCOPE, not a'
+\echo '    failure. See storm_event.ismarine and test 21.'
 SELECT reasoncode, count(*) AS n,
        CASE WHEN reasoncode IN ('UNMAPPED_FIPS','NAME_CODE_MISMATCH',
                                 'UNPARSEABLE_DAMAGE','ZONE_UNMAPPED','ZONE_NAME_MISMATCH')
@@ -179,10 +181,12 @@ SELECT sum(dmg)                    AS event_total,
 FROM per_event;
 
 \echo '=== 18. ZONE BRIDGE -- marine events never attributed to a county ==='
+\echo '    Uses ismarine, not cz_type=M: the M test alone missed the 43,860'
+\echo '    CZ_TYPE=Z events over marine pseudo-states, the larger group.'
 SELECT count(*) AS marine_in_bridge,
        CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS result
 FROM storm_event_county b JOIN storm_event e ON e.eventid=b.eventid
-WHERE e.sourcecztype='M';
+WHERE e.ismarine;
 
 \echo '=== 19. ZONE BRIDGE -- attribution coverage (informational) ==='
 SELECT e.sourcecztype,
@@ -196,3 +200,117 @@ SELECT (SELECT count(*) FROM storm_event WHERE sourcecztype='C' AND fips IS NOT 
        (SELECT count(DISTINCT eventid) FROM storm_event_county)                      AS with_zone_bridge,
        (SELECT count(DISTINCT eventid) FROM storm_event_county)
      - (SELECT count(*) FROM storm_event WHERE sourcecztype='C' AND fips IS NOT NULL) AS events_gained;
+
+\echo '=== 21. THE BOOKS CLOSE -- attributed + quarantined + out-of-scope = loaded ==='
+\echo '    Three terms, not two. Marine events are OUT OF SCOPE: open water'
+\echo '    is in no county, so they are excluded by predicate (ismarine),'
+\echo '    NOT quarantined. Quarantining them would have stored 78 MB of'
+\echo '    duplicated payload conveying nothing derivable, growing ~3,000'
+\echo '    rows a year, and made "correct by nature" the largest entry in a'
+\echo '    table that means "something went wrong".'
+\echo '    The audit property is unchanged: nothing is unaccounted for.'
+WITH t AS (
+    SELECT (SELECT count(*) FROM storm_event)                          AS loaded,
+           (SELECT count(DISTINCT eventid) FROM storm_event_county)    AS attributed,
+           (SELECT count(DISTINCT sourcekey) FROM etl.reject_rows
+             WHERE sourcesystem='NOAA'
+               AND reasoncode IN ('ZONE_UNMAPPED','ZONE_NAME_MISMATCH')) AS quarantined,
+           (SELECT count(*) FROM storm_event WHERE ismarine)           AS out_of_scope
+)
+SELECT loaded, attributed, quarantined, out_of_scope,
+       loaded - attributed - quarantined - out_of_scope AS unaccounted_for,
+       CASE WHEN loaded = attributed + quarantined + out_of_scope
+            THEN 'PASS' ELSE 'FAIL' END AS result
+FROM t;
+
+\echo '=== 22. No event is BOTH attributed and quarantined ==='
+\echo '    Catches the stale-reject bug: a rule change rescues an event but'
+\echo '    the append-only quarantine keeps the old verdict, and test 21'
+\echo '    still balances because the double-count cancels out.'
+SELECT count(*) AS attributed_yet_quarantined,
+       CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS result
+FROM (SELECT DISTINCT eventid FROM storm_event_county) b
+JOIN etl.reject_rows j
+  ON j.sourcesystem='NOAA' AND j.sourcekey = b.eventid::text
+ AND j.reasoncode IN ('ZONE_UNMAPPED','ZONE_NAME_MISMATCH');
+
+\echo '=== 23. Marine is SCOPE, not quarantine -- reject_rows holds none ==='
+\echo '    Guards against the retired MARINE_NO_COUNTY design coming back,'
+\echo '    e.g. by a rebuild against an older loader.'
+SELECT (SELECT count(*) FROM storm_event WHERE ismarine)            AS marine_events,
+       (SELECT count(*) FROM etl.reject_rows
+         WHERE sourcesystem='NOAA' AND reasoncode='MARINE_NO_COUNTY') AS marine_in_quarantine,
+       CASE WHEN (SELECT count(*) FROM etl.reject_rows
+                   WHERE sourcesystem='NOAA' AND reasoncode='MARINE_NO_COUNTY') = 0
+             AND (SELECT count(*) FROM storm_event WHERE ismarine) > 0
+            THEN 'PASS' ELSE 'FAIL' END AS result;
+
+\echo '=== 24. GUARDRAIL -- the INFERRED half of ismarine never swallows a real state ==='
+\echo '    ismarine has two clauses and they need different standards.'
+\echo "    CZ_TYPE='M' is NOAA DECLARING the event marine -- taken at face"
+\echo '    value by design. The Z clause is an INFERENCE we make: sourcezone'
+\echo '    is NULL, therefore the state was a marine pseudo-code. That is'
+\echo '    where a bug in OUR code would show up, so that is what is guarded.'
+\echo '    If a real state ever failed to build a zone key, its events would'
+\echo '    silently vanish from county analysis as "open water".'
+SELECT count(*) AS real_state_events_inferred_marine,
+       CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS result
+FROM storm_event e JOIN raw.storm_events r ON r.event_id = e.eventid
+WHERE e.sourcecztype='Z' AND e.sourcezone IS NULL
+  AND EXISTS (SELECT 1 FROM state s WHERE upper(s.statename) = upper(btrim(r.state)));
+
+\echo '=== 24b. NOAA anomaly watch: CZ_TYPE=M rows filed under a real state ==='
+\echo '    Informational only -- this test has no pass/fail verdict, and the'
+\echo '    word is spelled out nowhere above because rebuild.sh greps this'
+\echo '    log for it. 7,512 of 7,513 marine rows'
+\echo '    use a marine pseudo-state; exactly ONE does not -- event 5269674,'
+\echo "    a 2001 waterspout filed as FLORIDA / SANTA ROSA (12113). It is a'"
+\echo '    NOAA filing error, not ours, and it is inert: no damage, no'
+\echo '    casualties, so no total moves whether it is counted or not. It'
+\echo '    keeps FIPS NULL because migration 003 forbids a non-C row from'
+\echo '    carrying a county, which is the right rule to keep for one row.'
+\echo '    Printed every run so a future file adding more gets noticed.'
+SELECT e.eventid, r.state, r.cz_name,
+       LPAD(r.state_fips::text,2,'0') || LPAD(r.cz_fips::text,3,'0') AS implied_fips,
+       r.event_type, e.propertydamageusd, e.deathsdirect
+FROM storm_event e JOIN raw.storm_events r ON r.event_id = e.eventid
+WHERE e.sourcecztype='M'
+  AND EXISTS (SELECT 1 FROM state s WHERE upper(s.statename) = upper(btrim(r.state)))
+ORDER BY e.eventid;
+
+\echo '=== 25. ZONE RESOLUTION -- provenance breakdown (informational) ==='
+SELECT COALESCE(zoneresolution,'(county-coded)') AS zoneresolution,
+       count(DISTINCT eventid) AS events, count(*) AS bridge_rows
+FROM storm_event_county GROUP BY 1 ORDER BY 2 DESC;
+
+\echo '=== 26. GUARDRAIL -- normalisation collapsed no distinct zone names ==='
+\echo '    Any collision here must ALSO exist in the raw names, i.e. be a'
+\echo '    genuine NWS split sharing a name (ID Caribou Range, PA Bucks).'
+\echo '    A collision the normaliser INVENTED would mean tier C could'
+\echo '    re-key an event onto the wrong zone.'
+WITH k AS (
+    SELECT statecode, zone,
+           upper(regexp_replace(min(zonename),'[^A-Za-z0-9]','','g')) AS raw_key,
+           etl.zone_name_key(min(zonename))                           AS norm_key
+    FROM zone_county_crosswalk GROUP BY statecode, zone
+),
+norm_dup AS (SELECT statecode, norm_key FROM k GROUP BY 1,2 HAVING count(*)>1),
+raw_dup  AS (SELECT statecode, raw_key  FROM k GROUP BY 1,2 HAVING count(*)>1)
+SELECT (SELECT count(*) FROM norm_dup) AS collisions_after_normalising,
+       (SELECT count(*) FROM raw_dup)  AS collisions_already_in_source,
+       CASE WHEN (SELECT count(*) FROM norm_dup) = (SELECT count(*) FROM raw_dup)
+            THEN 'PASS' ELSE 'FAIL' END AS result;
+
+\echo '=== 27. GUARDRAIL -- tier C never re-keyed onto an ambiguous name ==='
+SELECT count(*) AS renumbered_with_ambiguous_name,
+       CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS result
+FROM storm_event_county b
+JOIN storm_event e         ON e.eventid = b.eventid
+JOIN raw.storm_events r    ON r.event_id = e.eventid
+WHERE b.zoneresolution = 'renumbered'
+  AND (SELECT count(*) FROM (
+          SELECT statecode, zone FROM zone_county_crosswalk
+          GROUP BY statecode, zone
+          HAVING statecode = left(e.sourcezone,2)
+             AND etl.zone_name_key(min(zonename)) = etl.zone_name_key(r.cz_name)
+       ) t) <> 1;

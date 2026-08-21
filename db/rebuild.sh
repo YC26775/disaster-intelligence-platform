@@ -99,6 +99,8 @@ psql_f "$SCRIPT_DIR/migrations/002_facts_fema.sql"
 psql_f "$SCRIPT_DIR/migrations/003_facts_noaa.sql"
 psql_f "$SCRIPT_DIR/migrations/004_zone_bridge.sql"
 psql_f "$SCRIPT_DIR/migrations/005_noaa_state_crosswalk.sql"
+psql_f "$SCRIPT_DIR/migrations/006_zone_resolution.sql"
+psql_f "$SCRIPT_DIR/migrations/007_event_scope.sql"
 
 # --- census: stage ----------------------------------------------------
 step "Staging Census sources"
