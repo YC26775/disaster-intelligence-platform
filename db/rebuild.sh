@@ -84,7 +84,9 @@ if [ "${1:-}" = "--drop" ]; then
   # to county instead of the tables themselves, leaving storm_event holding
   # stale rows with no referential integrity -- and migration 003's
   # CREATE TABLE IF NOT EXISTS would then skip recreating it.
-  psql_c "DROP TABLE IF EXISTS storm_event_county, zone_county_crosswalk, noaa_state_crosswalk,
+  psql_c "DROP VIEW  IF EXISTS county_year_metrics CASCADE;"
+  psql_c "DROP TABLE IF EXISTS county_year_summary,
+                                storm_event_county, zone_county_crosswalk, noaa_state_crosswalk,
                                 storm_event, storm_episode, event_type,
                                 femapacountyobligation, femapastateobligation, femadisastercost,
                                 femacountydesignation, femaareadesignation, femadisaster,
@@ -103,6 +105,7 @@ psql_f "$SCRIPT_DIR/migrations/005_noaa_state_crosswalk.sql"
 psql_f "$SCRIPT_DIR/migrations/006_zone_resolution.sql"
 psql_f "$SCRIPT_DIR/migrations/007_event_scope.sql"
 psql_f "$SCRIPT_DIR/migrations/008_facts_fema_cost.sql"
+psql_f "$SCRIPT_DIR/migrations/009_summary.sql"
 
 # --- census: stage ----------------------------------------------------
 step "Staging Census sources"
@@ -320,6 +323,12 @@ step "Verifying"
 # second EXIT trap would silently discard the staging cleanup.
 VERIFY_LOG="$(mktemp -t dip-verify.XXXXXX)"
 
+# --- serving layer ----------------------------------------------------
+# LAST, because it reads the output of every fact loader above. This is
+# the project's cache tier in table form -- see docs/api_design.md.
+step "Rebuilding summary tables (serving layer)"
+psql_f "$SCRIPT_DIR/load/rollup_01_county_year.sql"
+
 verify_one() { docker exec -i "$CONTAINER" psql -U "$DBUSER" -d "$DB" -f - < "$1"; }
 {
   verify_one "$SCRIPT_DIR/verify/census.sql"
@@ -337,6 +346,11 @@ verify_one() { docker exec -i "$CONTAINER" psql -U "$DBUSER" -d "$DB" -f - < "$1
   if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
        "SELECT count(*) > 0 FROM storm_event" | grep -q t; then
     verify_one "$SCRIPT_DIR/verify/noaa.sql"
+  fi
+  if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
+       "SELECT to_regclass('county_year_summary') IS NOT NULL
+               AND EXISTS (SELECT 1 FROM county_year_summary)" | grep -q t; then
+    verify_one "$SCRIPT_DIR/verify/rollup.sql"
   fi
 } 2>&1 | tee "$VERIFY_LOG"
 
