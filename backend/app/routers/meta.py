@@ -1,0 +1,68 @@
+"""Coverage and vocabulary.
+
+/meta/coverage exists so the FRONTEND CAN RENDER THE CAVEATS instead of
+hardcoding them. Every number here is computed live, so a reload that
+changes coverage changes the disclosure automatically -- the alternative
+is a footnote that silently goes stale.
+"""
+from fastapi import APIRouter
+
+from .. import db
+from ..common import ALLOCATION_NOTE, COUNTY_SCOPE_NOTE, PER_CAPITA_NOTE
+
+router = APIRouter(prefix="/meta", tags=["meta"])
+
+
+@router.get("/coverage")
+def coverage() -> dict:
+    """What the county layer does and does not cover -- api_design.md §3."""
+    row = db.fetch_one(
+        """
+        SELECT
+          (SELECT count(*) FROM storm_event)                                AS events_total,
+          (SELECT count(*) FROM storm_event WHERE ismarine)                 AS events_marine,
+          (SELECT count(DISTINCT sourcekey) FROM etl.reject_rows
+            WHERE sourcesystem = 'NOAA'
+              AND reasoncode IN ('ZONE_UNMAPPED','ZONE_NAME_MISMATCH'))     AS events_unattributed,
+          (SELECT count(DISTINCT eventid) FROM storm_event_county)          AS events_attributed,
+          (SELECT min(eventyear) FROM county_year_summary)                  AS year_min,
+          (SELECT max(eventyear) FROM county_year_summary)                  AS year_max,
+          (SELECT max(vintageyear) FROM countydemographic)                  AS population_through
+        """
+    )
+    total = row["events_total"] or 1
+    return {
+        "events": {
+            "total": row["events_total"],
+            "attributed_to_counties": row["events_attributed"],
+            "excluded_marine": row["events_marine"],
+            "excluded_unattributed": row["events_unattributed"],
+            "county_coverage_pct": round(100.0 * row["events_attributed"] / total, 2),
+        },
+        "years": {"min": row["year_min"], "max": row["year_max"]},
+        "population_published_through": row["population_through"],
+        "notes": {
+            "county_scope": COUNTY_SCOPE_NOTE,
+            "allocation": ALLOCATION_NOTE,
+            "per_capita": PER_CAPITA_NOTE,
+        },
+    }
+
+
+@router.get("/categories")
+def categories() -> dict:
+    rows = db.fetch_all(
+        "SELECT DISTINCT normalizedcategory AS category FROM event_type ORDER BY 1"
+    )
+    return {"categories": [r["category"] for r in rows]}
+
+
+@router.get("/states")
+def states() -> dict:
+    rows = db.fetch_all(
+        """SELECT s.statecode, s.statename,
+                  count(c.fips) FILTER (WHERE NOT c.ishistorical) AS counties
+           FROM state s LEFT JOIN county c ON c.statecode = s.statecode
+           GROUP BY 1,2 ORDER BY 1"""
+    )
+    return {"states": rows}

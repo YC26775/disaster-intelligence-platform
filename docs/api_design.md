@@ -89,7 +89,8 @@ different reasons** population can be absent, and they need different UI copy.
 
 | Question | Read | Never read |
 | :-- | :-- | :-- |
-| county rankings, trends, per-capita | `county_year_metrics` (view) | the fact tables |
+| county rankings/trends **aggregated across years** | `county_year_summary` — then compute the ratio from the summed numerator ÷ population | the fact tables; the view's per-row ratios |
+| a **single** (county, year, category) row's per-capita | `county_year_metrics` (view) | the fact tables |
 | national / state totals | `storm_event` directly | `SUM` of county rows — see §3 |
 | individual event detail, `/events` | `storm_event` + `storm_event_county` | — |
 | FEMA declarations (eligibility) | `femacountydesignation` | — |
@@ -97,7 +98,23 @@ different reasons** population can be absent, and they need different UI copy.
 
 `county_year_metrics` is a view over `county_year_summary` that adds `damagepercapita`,
 `eventsper100k`, `deathsper100k`, and `percapitaisexact`. It is pure arithmetic on one
-row — no join, no measurable cost — so endpoints can read it as freely as the base table.
+row — no join, no measurable cost.
+
+⚠️ **But its ratios are per `(fips, year, category)` row, so they must not be aggregated.**
+`AVG(damagepercapita)` over ten years is the *average of ten ratios*, which is not the
+ten-year damage per capita — it silently weights a quiet year the same as a catastrophic one.
+Any endpoint that spans multiple years must sum the **numerator** from
+`county_year_summary` and divide by population itself:
+
+```sql
+-- RIGHT: one ratio, computed once from the totals
+sum(propertydamageusd) / max(population)
+-- WRONG: the mean of many ratios
+avg(damagepercapita)
+```
+
+Use the view for single-row reads; use the base table plus your own division for anything
+aggregated. `/rankings` and `/trends` do the latter.
 
 ---
 
@@ -236,3 +253,38 @@ compares a carried-forward denominator against a real one.
   alone (~1.7 GB), which materially changes instance sizing.
 - **Every endpoint's numbers should be reproducible by a `verify/` test.** If an endpoint
   can produce a figure no test asserts, that figure is unverified.
+
+---
+
+## 8. As-built (Phase 3, EPIC 4)
+
+Implemented in `backend/` — FastAPI + psycopg3, 19 integration tests passing against the
+local database. See `backend/README.md` to run it.
+
+### 8.1 Decisions taken during implementation
+
+| decision | rationale |
+| :-- | :-- |
+| **Directory is `backend/`, not `api/`** | ROADMAP's repo tree said `api/`, but `backend/` already existed in the repo. Creating a parallel `api/` would leave two homes for the same code. ROADMAP updated to match reality. |
+| **Analytics endpoints read `county_year_summary`, not `county_year_metrics`** | The view's ratios are per `(fips, year, category)` row. Rankings aggregate *across* years, so they must recompute the ratio from summed numerator ÷ population — using the view's precomputed ratio would average ratios, which is wrong. The view remains correct for single-row reads. |
+| **`metric` is a whitelist dict** | It selects an `ORDER BY` expression, so it changes SQL *structure* and can never be a bound parameter. A dict lookup makes an unknown value a 422 instead of an injection surface. |
+| **Connections are `read_only = True`** | The API never writes. Declaring it means a stray write fails loudly rather than mutating the serving database. |
+| **Disclosures are returned in the payload** | §3–§5 caveats travel with the numbers rather than living only in this document, which a frontend developer may never open. |
+| **`exact_population_only` query flag added** | Lets a caller demand published denominators only, instead of re-deriving the `populationbasis` rule client-side. |
+
+### 8.2 Endpoints added beyond the ROADMAP list
+
+ROADMAP EPIC 4 specified `/events`, `/rankings`, `/trends`, `/compare`, `/counties/{fips}`,
+`/health`. Three more proved necessary:
+
+- **`GET /meta/coverage`** — computes §3's exclusions live, so the frontend renders the
+  caveat from data instead of hardcoding a footnote that silently goes stale.
+- **`GET /meta/categories`**, **`GET /meta/states`** — filter vocabularies. Without them the
+  frontend hardcodes 15 category strings and drifts from `event_type`.
+
+### 8.3 A default that was wrong
+
+The first `config.py` defaulted `db_password` to `postgres`; `docker-compose.yml` uses
+`devpass`. Every test failed with a 30-second pool timeout — 8.5 minutes for one run. Fixed,
+and `connect_timeout`/`pool_timeout` are now 5s so "the database is down" fails fast and
+legibly rather than looking like a hang.
