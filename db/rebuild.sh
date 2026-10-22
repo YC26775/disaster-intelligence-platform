@@ -106,6 +106,7 @@ psql_f "$SCRIPT_DIR/migrations/006_zone_resolution.sql"
 psql_f "$SCRIPT_DIR/migrations/007_event_scope.sql"
 psql_f "$SCRIPT_DIR/migrations/008_facts_fema_cost.sql"
 psql_f "$SCRIPT_DIR/migrations/009_summary.sql"
+psql_f "$SCRIPT_DIR/migrations/010_sort_indexes.sql"
 
 # --- census: stage ----------------------------------------------------
 step "Staging Census sources"

@@ -288,3 +288,43 @@ The first `config.py` defaulted `db_password` to `postgres`; `docker-compose.yml
 `devpass`. Every test failed with a 30-second pool timeout — 8.5 minutes for one run. Fixed,
 and `connect_timeout`/`pool_timeout` are now 5s so "the database is down" fails fast and
 legibly rather than looking like a hang.
+
+---
+
+## 9. Frontend contract (Phase 4)
+
+Built in `frontend/`. The API's `disclosures` object is a **two-sided contract** — the API
+ships the caveat, and the UI is obliged to render it. `DisclosurePanel` does that on every
+analytic view; `src/api/types.ts` types the object explicitly rather than as a loose record,
+so dropping a field is a compile error rather than a silent omission.
+
+### 9.1 Endpoint added for the frontend
+
+**`GET /meta/counties?state=XX`** — the state→county cascade the Event Explorer needs
+(EPIC 5 AC). Excludes `ishistorical` counties by default: a filter dropdown offering
+"Shannon County SD" next to its own successor "Oglala Lakota County" is confusing, and the
+retired code is still reachable directly through `/counties/{fips}`, which resolves it via
+the crosswalk.
+
+### 9.2 How the UI honours §4 (per-capita) and §5 (FEMA)
+
+| rule | UI behaviour |
+| :-- | :-- |
+| per-capita `null` ≠ 0 | renders the word **Unavailable**, italic and greyed |
+| carried-forward denominator | **`est`** badge with a tooltip naming the 2025 vintage |
+| per-capita ranking excludes counties | the excluded count is shown in the disclosure header |
+| compare sides not comparable | amber warning; the per-capita row is not presented as a like-for-like |
+| allocation < 1.0 | a **%** chip on the row; the event modal lists every county and notes the shares sum to 100% |
+| NOAA ≠ FEMA | separate cards on the county page, the reason between them, **no combined total computed anywhere** |
+| county sums ≠ national | the Trends scope selector is explicit and the API's scope note renders under the chart |
+
+### 9.3 Full-stack integration test
+
+`scripts/integration_test.py` exercises **every endpoint the frontend calls, through the
+Vite proxy** — the real browser path, `:5173/api/* → :8000 → Postgres` — and asserts the
+response shapes match `src/api/types.ts`. It catches contract drift between API and UI that
+neither the backend's own tests nor `tsc` can see. 22 checks.
+
+```bash
+backend/.venv/bin/python scripts/integration_test.py   # needs all three services up
+```

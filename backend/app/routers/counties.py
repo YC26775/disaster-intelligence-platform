@@ -42,8 +42,12 @@ def county_profile(fips: str, top_events: int = Query(5, ge=0, le=50)) -> dict:
     )
 
     by_cat = db.fetch_all(
-        """SELECT eventcategory AS category, sum(eventcount) AS event_count,
-                  sum(propertydamageusd) AS damage_usd
+        """SELECT eventcategory AS category,
+                  sum(eventcount)                          AS event_count,
+                  sum(propertydamageusd)                   AS damage_usd,
+                  sum(cropdamageusd)                       AS crop_damage_usd,
+                  sum(deathsdirect + deathsindirect)       AS deaths,
+                  sum(injuriesdirect + injuriesindirect)   AS injuries
            FROM county_year_summary WHERE fips = %(f)s
            GROUP BY 1 ORDER BY 3 DESC""",
         {"f": fips},
@@ -102,8 +106,15 @@ def county_profile(fips: str, top_events: int = Query(5, ge=0, le=50)) -> dict:
             "injuries": float(storm["injuries"] or 0),
             "first_year": storm["first_year"], "last_year": storm["last_year"],
             "by_category": [
-                {"category": r["category"], "event_count": int(r["event_count"]),
-                 "damage_usd": float(r["damage_usd"])} for r in by_cat
+                # All four measures, so the UI can switch the breakdown
+                # chart between damage / events / deaths / injuries
+                # without another round trip.
+                {"category": r["category"],
+                 "event_count": int(r["event_count"]),
+                 "damage_usd": float(r["damage_usd"]),
+                 "crop_damage_usd": float(r["crop_damage_usd"]),
+                 "deaths": float(r["deaths"]),
+                 "injuries": float(r["injuries"])} for r in by_cat
             ],
             "top_events": [
                 {"event_id": r["eventid"],

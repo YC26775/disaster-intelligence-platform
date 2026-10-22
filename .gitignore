@@ -35,3 +35,6 @@ build/
 /datasets/*
 !/datasets/README.md
 disaster-intelligence-platform_datasets/
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo

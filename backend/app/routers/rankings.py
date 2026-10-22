@@ -43,7 +43,8 @@ def rankings(
     category: str | None = Query(None, description="normalized event category"),
     year_from: int | None = Query(None, ge=1996),
     year_to: int | None = Query(None, le=2100),
-    limit: int = Query(20, ge=1),
+    limit: int = Query(20, ge=1, le=4000,
+                       description="max 4000 -- above every county that exists (3,223)"),
     exact_population_only: bool = Query(
         False,
         description="exclude rows whose population was carried forward from the "
@@ -79,6 +80,7 @@ def rankings(
 
     sql = f"""
         SELECT c.fips, c.countyname, c.statecode,
+               c.centroidlat, c.centroidlon,
                {expr}                                   AS value,
                sum(m.eventcount)                        AS event_count,
                sum(m.propertydamageusd)                 AS damage_usd,
@@ -90,7 +92,7 @@ def rankings(
         FROM county_year_summary m
         JOIN county c ON c.fips = m.fips
         WHERE {' AND '.join(where)}
-        GROUP BY c.fips, c.countyname, c.statecode
+        GROUP BY c.fips, c.countyname, c.statecode, c.centroidlat, c.centroidlon
         HAVING {expr} IS NOT NULL
         ORDER BY value DESC NULLS LAST
         LIMIT %(limit)s
@@ -127,6 +129,11 @@ def rankings(
                 "deaths": float(r["deaths"]),
                 "population": r["population"],
                 "population_exact": r["population_exact"],
+                # Centroids come from the Census Gazetteer and exist for
+                # 3,222 of 3,235 counties -- the 13 island areas have
+                # none, so a map must tolerate nulls rather than assume.
+                "lat": float(r["centroidlat"]) if r["centroidlat"] is not None else None,
+                "lon": float(r["centroidlon"]) if r["centroidlon"] is not None else None,
             }
             for i, r in enumerate(rows)
         ],

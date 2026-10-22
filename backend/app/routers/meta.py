@@ -8,7 +8,8 @@ is a footnote that silently goes stale.
 from fastapi import APIRouter
 
 from .. import db
-from ..common import ALLOCATION_NOTE, COUNTY_SCOPE_NOTE, PER_CAPITA_NOTE
+from ..common import (ALLOCATION_NOTE, COUNTY_SCOPE_NOTE, PER_CAPITA_NOTE,
+                      validate_state)
 
 router = APIRouter(prefix="/meta", tags=["meta"])
 
@@ -66,3 +67,28 @@ def states() -> dict:
            GROUP BY 1,2 ORDER BY 1"""
     )
     return {"states": rows}
+
+
+@router.get("/counties")
+def counties(state: str | None = None, include_historical: bool = False) -> dict:
+    """Counties, optionally scoped to one state -- the state->county cascade.
+
+    Added for the Event Explorer filter panel (ROADMAP EPIC 5), which
+    needs the county list for a chosen state.
+
+    include_historical defaults to FALSE because these feed a *filter UI*
+    for present-day geography. The retired codes are still queryable
+    directly -- /counties/{fips} resolves them through the crosswalk --
+    but offering "Shannon County SD" in a dropdown alongside its own
+    successor "Oglala Lakota County" would just confuse the user.
+    """
+    state = validate_state(state)
+    rows = db.fetch_all(
+        """SELECT c.fips, c.countyname AS name, c.statecode AS state, c.ishistorical
+           FROM county c
+           WHERE (%(s)s::char(2) IS NULL OR c.statecode = %(s)s)
+             AND (%(hist)s OR NOT c.ishistorical)
+           ORDER BY c.statecode, c.countyname""",
+        {"s": state, "hist": include_historical},
+    )
+    return {"state": state, "count": len(rows), "counties": rows}

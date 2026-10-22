@@ -27,7 +27,10 @@ class Settings(BaseSettings):
 
     # Hard ceiling on any page size. Without it a caller can ask for a
     # million rows and turn a fast endpoint into an outage.
-    max_page_size: int = 500
+    # 4000 so /rankings can return every county that exists (3,223) in
+    # one page. /events keeps its own tighter per-request limit; this is
+    # the ceiling, not the default.
+    max_page_size: int = 4000
 
     # Fail fast. The default 30s pool timeout turns "Postgres isn't
     # running" into a 30-second hang per request, which during a test run
