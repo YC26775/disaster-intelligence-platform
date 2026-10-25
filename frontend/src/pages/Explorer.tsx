@@ -21,8 +21,9 @@
  */
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { useEvent, useEvents } from "../api/hooks";
+import { useEvents } from "../api/hooks";
 import { DataState } from "../components/DataState";
+import { EventModal } from "../components/EventModal";
 import { DisclosurePanel } from "../components/Disclosure";
 import {
   CategorySelect, CountySelect, FilterPanel, Label, NumberField, StateSelect, YearRange,
@@ -67,7 +68,6 @@ export function Explorer() {
     offset: keyset ? 0 : f.page * f.limit,
     limit: f.limit,
   });
-  const detail = useEvent(openId);
   const rows = q.data?.results ?? [];   // already sorted by the server
 
   const header = (key: SortKey, label: string, cls = "") => (
@@ -208,62 +208,7 @@ export function Explorer() {
         </div>
       </section>
 
-      {openId !== null && (
-        <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/40 p-4 sm:items-center"
-             onClick={() => setOpenId(null)}>
-          <div className="max-h-[80vh] w-full max-w-2xl overflow-auto rounded-lg bg-white p-5 shadow-xl"
-               onClick={(e) => e.stopPropagation()}>
-            {detail.isLoading && <p className="text-sm text-slate-500">Loading…</p>}
-            {detail.data && (
-              <>
-                <div className="flex items-start justify-between gap-4">
-                  <div>
-                    <h3 className="text-base font-semibold">{detail.data.event_type}</h3>
-                    <p className="text-sm text-slate-500">
-                      {dateOnly(detail.data.begin)} · {detail.data.category} · event {detail.data.event_id}
-                    </p>
-                  </div>
-                  <button onClick={() => setOpenId(null)} className="text-slate-400 hover:text-slate-700">✕</button>
-                </div>
-                <dl className="mt-4 grid grid-cols-3 gap-3 text-sm">
-                  <div><dt className="text-xs text-slate-500">Damage</dt>
-                       <dd className="font-medium">{usd(detail.data.property_damage_usd)}</dd></div>
-                  <div><dt className="text-xs text-slate-500">Deaths</dt>
-                       <dd className="font-medium">{num(detail.data.deaths)}</dd></div>
-                  <div><dt className="text-xs text-slate-500">Injuries</dt>
-                       <dd className="font-medium">{num(detail.data.injuries)}</dd></div>
-                </dl>
-                <h4 className="mt-5 text-xs font-semibold uppercase tracking-wide text-slate-500">
-                  Counties ({detail.data.counties.length})
-                </h4>
-                {detail.data.counties.length > 1 && (
-                  <p className="mt-1 text-xs text-slate-500">
-                    This event covered several counties. Each row shows that county's share —
-                    the shares sum to 100%, so the damage is split, not duplicated.
-                  </p>
-                )}
-                <ul className="mt-2 divide-y divide-slate-100 rounded border border-slate-200">
-                  {detail.data.counties.map((c) => (
-                    <li key={c.fips} className="flex items-center justify-between px-3 py-1.5 text-sm">
-                      <Link to={`/counties/${c.fips}`} onClick={() => setOpenId(null)}
-                            className="hover:underline">{c.county}, {c.state}</Link>
-                      <span className="tabular-nums text-slate-500">
-                        {(c.allocation * 100).toFixed(1)}%
-                        <span className="ml-2 text-xs text-slate-400">{c.zone_resolution ?? c.allocation_method}</span>
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-                {detail.data.narrative && (
-                  <p className="mt-4 whitespace-pre-line text-sm leading-relaxed text-slate-700">
-                    {detail.data.narrative}
-                  </p>
-                )}
-              </>
-            )}
-          </div>
-        </div>
-      )}
+      <EventModal eventId={openId} onClose={() => setOpenId(null)} />
     </div>
   );
 }

@@ -92,3 +92,24 @@ def counties(state: str | None = None, include_historical: bool = False) -> dict
         {"s": state, "hist": include_historical},
     )
     return {"state": state, "count": len(rows), "counties": rows}
+
+
+@router.get("/incident-types")
+def incident_types() -> dict:
+    """FEMA incident types, for the FEMA-source filter.
+
+    Deliberately NOT mapped to NOAA's normalizedcategory. The two
+    taxonomies are lossy in both directions -- FEMA 'Biological' (COVID,
+    6,465 county designations) has no NOAA equivalent, and NOAA Hail and
+    Thunderstorm are almost never declared on their own -- so a bridge
+    would invite comparisons the data cannot support. See ROADMAP.
+    """
+    rows = db.fetch_all(
+        """SELECT fd.incidenttype AS incident_type,
+                  count(DISTINCT fd.disasternumber) AS disasters
+           FROM femadisaster fd
+           WHERE EXISTS (SELECT 1 FROM femacountydesignation d
+                          WHERE d.disasternumber = fd.disasternumber)
+           GROUP BY 1 ORDER BY 2 DESC""")
+    return {"incident_types": [r["incident_type"] for r in rows],
+            "detail": rows}

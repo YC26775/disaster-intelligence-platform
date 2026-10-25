@@ -63,10 +63,12 @@ export function CategorySelect({ value, onChange, allLabel = "All categories" }:
   );
 }
 
-export function YearRange({ from, to, onFrom, onTo }: {
+export function YearRange({ from, to, onFrom, onTo, min = YEAR_MIN }: {
   from: number; to: number; onFrom: (n: number) => void; onTo: (n: number) => void;
+  /** FEMA declarations start in 1959; NOAA's standard taxonomy in 1996. */
+  min?: number;
 }) {
-  const years = Array.from({ length: YEAR_MAX - YEAR_MIN + 1 }, (_, i) => YEAR_MIN + i);
+  const years = Array.from({ length: YEAR_MAX - min + 1 }, (_, i) => min + i);
   return (
     <div className="grid grid-cols-2 gap-2">
       <div>

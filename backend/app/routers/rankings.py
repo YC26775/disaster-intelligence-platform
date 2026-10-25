@@ -1,15 +1,34 @@
-"""County rankings.
+"""County rankings, over EITHER of two sources.
 
-Reads county_year_metrics ONLY -- never the fact tables. That view has
-api_design.md's five rules already baked in (bridge, allocation weight,
-marine excluded, NUMERIC measures, population nullable), so this endpoint
-cannot violate them by omission.
+NOAA metrics read county_year_summary, which already has api_design.md's
+five rules baked in (bridge, allocation weight, marine excluded, NUMERIC
+measures, nullable population), so they cannot be violated by omission.
+
+FEMA metrics read femacountydesignation / femapacountyobligation
+directly. No rollup: ranking all 3,235 counties by declaration count
+measures ~17 ms, so a summary table would optimise something already
+free (see ROADMAP on why county_fema_summary is deliberately not built).
+
+WHY `source` IS A SEPARATE PARAMETER AND NOT JUST MORE METRICS
+-------------------------------------------------------------
+The two sources DO NOT CROSS-REFERENCE. There is no event-to-disaster
+link anywhere in this database -- they meet only through County, at
+aggregate grain -- and they cover different periods:
+
+    NOAA events            1996-2026   (pre-1996 has no standard taxonomy)
+    FEMA declarations      1959-2026
+    FEMA PA obligations    1998-2026
+
+Putting both in one metric dropdown invites reading a NOAA rank and a
+FEMA rank as if they were the same measurement of the same thing. An
+explicit source switch keeps that boundary visible, and lets each source
+declare its own valid year range instead of inheriting NOAA's.
 """
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 
 from .. import db
-from ..common import (COUNTY_SCOPE_NOTE, PER_CAPITA_NOTE, page_limit,
-                      validate_category, validate_state, year_range)
+from ..common import (COUNTY_SCOPE_NOTE, FEMA_MONEY_NOTE, PER_CAPITA_NOTE,
+                      page_limit, validate_category, validate_state, year_range)
 from ..config import settings
 
 router = APIRouter(tags=["analytics"])
@@ -36,6 +55,118 @@ METRICS: dict[str, tuple[str, bool]] = {
 }
 
 
+# FEMA metrics. Same whitelist discipline as NOAA: the value picks a SQL
+# expression, so it changes query structure and can never be a parameter.
+#
+# avg_pa_per_declaration exists because COUNT ALONE IS MISLEADING, and
+# measurably so: Los Angeles County ranks #1 by declarations (88) but
+# #5 by dollars, averaging $26M each, while New York County ranks #1,104
+# by count (23) and #1 by dollars, averaging $691M. St. Martin Parish LA
+# has 54 declarations averaging $100k. Frequency and magnitude are
+# different questions and a single number answers neither.
+FEMA_METRICS: dict[str, str] = {
+    "fema_declarations":          "count(DISTINCT d.disasternumber)",
+    "fema_pa_obligated":          "COALESCE(sum(o.federalshareusd), 0)",
+    "fema_avg_pa_per_declaration": (
+        "CASE WHEN count(DISTINCT o.disasternumber) > 0 "
+        "     THEN COALESCE(sum(o.federalshareusd),0) "
+        "          / count(DISTINCT o.disasternumber) END"),
+}
+
+# PA project detail begins in 1998; declarations in 1959. An average that
+# divides 1998+ dollars by 1959+ declarations understates every county
+# with a long history, so the average uses the OBLIGATION disaster count
+# as its denominator (above), not the declaration count.
+FEMA_YEAR_MIN = 1959
+
+
+@router.get("/rankings/fema")
+def fema_rankings(
+    metric: str = Query("fema_declarations", description=f"one of: {', '.join(FEMA_METRICS)}"),
+    state: str | None = Query(None),
+    incident_type: str | None = Query(None, description="FEMA incident type, e.g. Hurricane"),
+    year_from: int | None = Query(None, ge=FEMA_YEAR_MIN),
+    year_to: int | None = Query(None, le=2100),
+    limit: int = Query(25, ge=1, le=4000),
+) -> dict:
+    """FEMA-sourced county rankings. Deliberately a separate path from
+    /rankings so the two sources cannot be silently interleaved."""
+    if metric not in FEMA_METRICS:
+        raise HTTPException(422, f"unknown metric {metric!r}; expected one of {sorted(FEMA_METRICS)}")
+    state = validate_state(state)
+    lo = year_from if year_from is not None else FEMA_YEAR_MIN
+    hi = year_to if year_to is not None else 2100
+    if lo > hi:
+        raise HTTPException(422, "year_from must be <= year_to")
+
+    expr = FEMA_METRICS[metric]
+    params: dict = {"lo": lo, "hi": hi, "limit": limit, "state": state,
+                    "incident": incident_type}
+
+    # LEFT JOIN to obligations: a county can be declared many times and
+    # still have no project-level dollars (PA detail covers 1,626 of
+    # 4,602 declared disasters). Those counties must still rank by count
+    # rather than vanish, so the dollar columns come back 0 / NULL.
+    sql = f"""
+        SELECT c.fips, c.countyname, c.statecode, c.centroidlat, c.centroidlon,
+               {expr}                                    AS value,
+               count(DISTINCT d.disasternumber)          AS declarations,
+               COALESCE(sum(o.federalshareusd), 0)       AS pa_obligated,
+               count(DISTINCT o.disasternumber)          AS disasters_with_dollars,
+               count(DISTINCT d.disasternumber) FILTER (WHERE d.iaprogramdeclared) AS ia_declared,
+               min(EXTRACT(YEAR FROM fd.declarationdate))::int AS first_year,
+               max(EXTRACT(YEAR FROM fd.declarationdate))::int AS last_year,
+               (SELECT dm.population FROM countydemographic dm
+                 WHERE dm.fips = c.fips ORDER BY dm.vintageyear DESC LIMIT 1) AS population
+        FROM femacountydesignation d
+        JOIN femadisaster fd ON fd.disasternumber = d.disasternumber
+        JOIN county c        ON c.fips = d.fips
+        LEFT JOIN femapacountyobligation o
+               ON o.fips = d.fips AND o.disasternumber = d.disasternumber
+        WHERE EXTRACT(YEAR FROM fd.declarationdate)::int BETWEEN %(lo)s AND %(hi)s
+          AND (%(state)s::char(2) IS NULL OR c.statecode = %(state)s)
+          AND (%(incident)s::text IS NULL OR fd.incidenttype = %(incident)s)
+        GROUP BY c.fips, c.countyname, c.statecode, c.centroidlat, c.centroidlon
+        HAVING {expr} IS NOT NULL AND {expr} <> 0
+        ORDER BY value DESC
+        LIMIT %(limit)s
+    """
+    rows = db.fetch_all(sql, params)
+    return {
+        "source": "FEMA",
+        "metric": metric,
+        "filters": {"state": state, "incident_type": incident_type,
+                    "year_from": lo, "year_to": hi if hi != 2100 else None},
+        "results": [
+            {"rank": i + 1, "fips": r["fips"], "county": r["countyname"], "state": r["statecode"],
+             "value": float(r["value"]) if r["value"] is not None else None,
+             "declarations": int(r["declarations"]),
+             "pa_obligated": float(r["pa_obligated"]),
+             "disasters_with_dollars": int(r["disasters_with_dollars"]),
+             "ia_declared": int(r["ia_declared"]),
+             "first_year": r["first_year"], "last_year": r["last_year"],
+             "population": r["population"],
+             "lat": float(r["centroidlat"]) if r["centroidlat"] is not None else None,
+             "lon": float(r["centroidlon"]) if r["centroidlon"] is not None else None}
+            for i, r in enumerate(rows)
+        ],
+        "disclosures": {
+            "fema_money": FEMA_MONEY_NOTE,
+            "source_boundary":
+                "FEMA and NOAA figures do not cross-reference: this database contains no "
+                "event-to-disaster link, so a county's FEMA rank and its NOAA rank measure "
+                "different things over different periods and must not be compared directly.",
+            "count_vs_magnitude":
+                "A declaration is binary -- it records that federal aid was authorised, not "
+                "how much. Counties with many small declarations can outrank counties with "
+                "few catastrophic ones. Compare 'Declarations' against 'PA obligated' and "
+                "'Average PA per declaration' rather than reading any one alone.",
+            "pa_coverage":
+                "Project-level dollars exist for 1,626 of 4,602 declared disasters (1998 "
+                "onward). A county showing $0 may simply predate that detail. Separately, "
+                "52.9% of all PA money is obligated at state scope and has no county at all.",
+        },
+    }
 @router.get("/rankings")
 def rankings(
     metric: str = Query("damage", description=f"one of: {', '.join(METRICS)}"),
@@ -52,7 +183,6 @@ def rankings(
     ),
 ) -> dict:
     if metric not in METRICS:
-        from fastapi import HTTPException
         raise HTTPException(422, f"unknown metric {metric!r}; expected one of {sorted(METRICS)}")
 
     expr, needs_pop = METRICS[metric]

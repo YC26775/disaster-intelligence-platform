@@ -3,7 +3,7 @@ import { useQuery, keepPreviousData } from "@tanstack/react-query";
 import { get } from "./client";
 import type {
   CompareResponse, CountyProfile, CountyRow, Coverage, EventDetail,
-  EventsResponse, RankingsResponse, StateRow, TrendsResponse,
+  EventsResponse, FemaRankingsResponse, RankingsResponse, StateRow, TrendsResponse,
 } from "./types";
 
 /** Reference data changes only when the database is rebuilt. */
@@ -48,6 +48,27 @@ export const useRankings = (p: RankingParams) =>
     // Keep the old table on screen while a new filter loads, so the page
     // does not flash empty on every keystroke.
     placeholderData: keepPreviousData,
+  });
+
+export interface FemaRankingParams {
+  metric: string; state?: string; incident_type?: string;
+  year_from?: number; year_to?: number; limit?: number;
+}
+export const useFemaRankings = (p: FemaRankingParams, enabled = true) =>
+  useQuery({
+    queryKey: ["fema-rankings", p],
+    queryFn: () => get<FemaRankingsResponse>("/rankings/fema", { ...p }),
+    enabled,
+    placeholderData: keepPreviousData,
+  });
+
+/** FEMA incident types, for the FEMA-source filter. */
+export const useIncidentTypes = () =>
+  useQuery({
+    queryKey: ["incident-types"],
+    queryFn: () => get<{ incident_types: string[] }>("/meta/incident-types")
+                     .then((r) => r.incident_types),
+    ...STATIC,
   });
 
 export interface TrendParams {

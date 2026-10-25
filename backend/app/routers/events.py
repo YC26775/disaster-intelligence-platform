@@ -221,9 +221,30 @@ def list_events(
 
 @router.get("/events/{event_id}")
 def get_event(event_id: int) -> dict:
+    # The NWS zone NAME is joined in so the UI can say "Eastern Monmouth"
+    # rather than just "NJ014".
+    #
+    # This is what makes two otherwise identical-looking rows legible:
+    # Monmouth County NJ is split into EASTERN and WESTERN forecast
+    # zones, so Hurricane Sandy produced two Coastal Flood events on the
+    # same day in the same county, each with its own $5.00B estimate.
+    # Without the zone name they read as a duplicated record.
+    #
+    # Taken from zone_county_crosswalk, so it reflects the SAME snapshot
+    # the attribution used -- reading it from anywhere else could show a
+    # name that disagrees with how the event was actually mapped.
     ev = db.fetch_one(
-        """SELECT e.*, t.noaalabel, t.normalizedcategory
-           FROM storm_event e JOIN event_type t ON t.eventtypeid = e.eventtypeid
+        """SELECT e.*, t.noaalabel, t.normalizedcategory,
+                  z.zonename, z.crosswalkvintage
+           FROM storm_event e
+           JOIN event_type t ON t.eventtypeid = e.eventtypeid
+           LEFT JOIN LATERAL (
+               SELECT min(x.zonename) AS zonename, min(x.crosswalkvintage) AS crosswalkvintage
+               FROM zone_county_crosswalk x
+               WHERE e.sourcezone IS NOT NULL
+                 AND x.statecode = left(e.sourcezone, 2)
+                 AND x.zone      = right(e.sourcezone, 3)
+           ) z ON TRUE
            WHERE e.eventid = %(id)s""",
         {"id": event_id},
     )
@@ -247,6 +268,11 @@ def get_event(event_id: int) -> dict:
         "deaths": ev["deathsdirect"] + ev["deathsindirect"],
         "injuries": ev["injuriesdirect"] + ev["injuriesindirect"],
         "source_cz_type": ev["sourcecztype"],
+        # NULL for county-coded and marine events -- only forecast-zone
+        # events have a zone.
+        "source_zone": (ev["sourcezone"] or "").strip() or None,
+        "source_zone_name": ev["zonename"],
+        "zone_vintage": ev["crosswalkvintage"].isoformat() if ev["crosswalkvintage"] else None,
         "is_marine": ev["ismarine"],
         "narrative": ev["eventnarrative"],
         "counties": [

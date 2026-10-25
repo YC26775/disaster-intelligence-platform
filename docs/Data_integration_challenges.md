@@ -46,6 +46,173 @@ tribal area rows and no county rows, so they are invisible to any join through
 view must disclose it rather than let a reader assume full coverage.
 `verify/fema.sql` reports all of the above.
 
+# 2.6 "One disaster" is not a grain NOAA supports — MEASURED, NOT BUILT
+
+A natural feature request: *"show the total damage for Hurricane Katrina"* rather than
+damage per county. `storm_episode` looks like the obvious key — aggregate its events and
+you have a storm.
+
+**It is not.** This section records why, because the failure is quantified and the negative
+result is more useful than the feature would have been.
+
+## 2.6.1 NOAA has no storm name. Anywhere.
+
+Every column the Storm Events bulk file provides:
+
+```
+begin_*, end_*, episode_id, event_id, state, state_fips, year, month_name,
+event_type, cz_type, cz_fips, cz_name, wfo, cz_timezone,
+injuries_*, deaths_*, damage_property, damage_crops, source,
+magnitude, magnitude_type, flood_cause, category, tor_*,
+begin/end_range/azimuth/location, begin/end_lat/lon,
+episode_narrative, event_narrative, data_source
+```
+
+No `storm_name`, no cyclone identifier, nothing structured. `wfo` is the **forecast
+office**, which is what *splits* a storm rather than what joins it. The name appears only
+inside free-text narrative, if at all.
+
+## 2.6.2 An episode is one forecast office's view, not one storm
+
+Hurricane Katrina is **at least five episodes**, because it crossed several WFO areas:
+
+| episode | damage | deaths | narrative opens |
+| --: | --: | --: | :-- |
+| 1198567 | **$31.30B** | 0 | *Storm surge damage in southeast Louisiana…* |
+| 1198565 | $16.93B | 816 | *Hurricane Katrina was one of the strongest…* |
+| 1198568 | $11.26B | 0 | *Storm surge damage across coastal Mississippi…* |
+| 1198566 | $7.35B | 166 | *Hurricane Katrina was one of the strongest…* |
+| 1198432 | $5.88B | 15 | *Hurricane Katrina will likely go down as…* |
+| | **$72.72B** | | |
+
+Presenting episode 1198565 as "Katrina" would understate the storm **more than fourfold**.
+
+## 2.6.3 ⚠️ Narrative keyword matching fails, and fails *wrongly*
+
+The only remaining option is scanning `episode_narrative` for the storm name. Measured
+against the five episodes above:
+
+| | |
+| :-- | --: |
+| Katrina total | **$72.72B** |
+| a `ILIKE '%katrina%'` scan finds | $30.16B |
+| it **misses** | **$42.56B** |
+| **miss rate** | **58.5%** |
+
+It misses the **single largest episode** ($31.30B), whose narrative describes the New
+Orleans levee failures without ever naming the hurricane.
+
+**Worse than incomplete — actively wrong.** Episode 1198568 (Mississippi storm surge,
+$11.26B) contains no "Katrina" but *does* say:
+
+> *"…approached or exceeded the surge associated with **Hurricane Camille**…"*
+
+A naive keyword scan therefore files Katrina's Mississippi surge under a **1969 hurricane**.
+That is the same class of failure as the Oklahoma FIPS collision and the FEMA `Statewide`
+capital-county trap: the query succeeds, the output looks plausible, and the attribution is
+silently wrong.
+
+And for a quarter of the data there is nothing to match on at all:
+
+| | |
+| :-- | --: |
+| episodes with damage | 120,231 |
+| of those, **no narrative at all** | **31,797 (26.4%)** |
+
+A smaller gap compounds it: **2 damage-bearing events ($0.10B) carry no `episode_id` at
+all**, so they belong to no episode and could not be grouped even if names existed.
+Negligible in dollars, but it confirms `episode_id` is not guaranteed.
+
+**Conclusion: narrative-based disaster grouping is not viable.** Not "needs tuning" —
+structurally unreliable, in a direction that fabricates cross-storm attributions.
+
+## 2.6.4 FEMA *does* have the name NOAA lacks — with the same fan-out
+
+`femadisaster.declarationtitle` is structured and consistently populated:
+
+```
+1602  DR  Hurricane  HURRICANE KATRINA  2005-08-28
+1603  DR  Hurricane  HURRICANE KATRINA  2005-08-29
+3212  EM  Hurricane  HURRICANE KATRINA  2005-08-27
+```
+
+⚠️ But a named storm is still **many disaster numbers** — Katrina is **52** (4 `DR`, 48
+`EM`), declared 2005-08-27 → 2005-09-30, touching counties in **47 states** as evacuee-host
+emergencies. FEMA fans out by state and declaration type exactly as NOAA fans out by
+forecast office.
+
+The difference is that FEMA's fan-out can be collapsed on a **reliable key**
+(`declarationtitle` + `incidenttype` + a date window) rather than on free text.
+
+**So a named-disaster view is buildable — on the FEMA side only, and it shows federal
+spending, not damage.** There is still no event↔disaster link (see §2), and after the
+measurement above there is no honest way to manufacture one.
+
+## 2.6.5 What was built instead
+
+Nothing at episode grain. The drill-down that *is* supportable — *"this event was one of 50
+in an episode totalling $24.96B"* — states only what NOAA actually records, and is noted as
+backlog rather than shipped.
+
+---
+
+# 2.7 Two NOAA rows that look like a duplicate, and almost never are
+
+A related scare worth recording, since the UI surfaced it before the explanation existed.
+
+Monmouth County NJ shows **two Coastal Flood events on 2012-10-28, each $5.00B**. They are
+not duplicates:
+
+```
+416946   zone NJZ014  EASTERN MONMOUTH   ends 29-OCT 22:00   $5.00B
+416948   zone NJZ013  WESTERN MONMOUTH   ends 29-OCT 23:00   $5.00B
+```
+
+**A county can contain several NWS forecast zones, and NOAA records one row per zone.**
+Monmouth is split east/west, so Hurricane Sandy (episode 68471) produced one assessment for
+each half. The differing end times show a human entered two assessments, not a system
+writing one row twice.
+
+Nor is the figure a state total repeated — the 50 NJ records in that episode carry *varied*
+per-zone estimates ($7.50B Eastern Ocean, $2.50B Western Ocean, $7.00M Salem) summing to
+**$25.0B**, consistent with Sandy's widely-cited ~$30B New Jersey damage.
+
+> **This is also why the zone bridge gives each event `allocation = 1.0` here.** Both zones
+> map to exactly one county, so Monmouth correctly receives $10B — NOAA's intent. Splitting
+> multi-zone counties 50/50 would have **halved** it.
+
+### How much genuine duplication exists: 0.04%
+
+Grouping on (state, zone, type, begin time, damage) flags 38,650 groups — but that key is
+too loose:
+
+| | groups |
+| :-- | --: |
+| flagged by the loose key | 38,650 |
+| differ by **location** | 29,948 |
+| differ by **magnitude** | 12,363 |
+| differ by **narrative** | 28,251 |
+| **identical on every field checked** | **2,271** |
+
+The flagged rows are dominated by **Thunderstorm Wind (16,514)** and **Hail (11,117)** —
+point observations, where several reports in one county at the same recorded minute at
+different coordinates are legitimately distinct.
+
+The true residual:
+
+```
+2,271 groups · 2,419 redundant rows · $164.28M
+                   = 0.04% of the $390.7B total
+```
+
+and most carry no damage at all (of 11,117 redundant Hail rows, 281 have a nonzero figure).
+
+**Disposition: left in place.** Deduplicating would require guessing which of two
+indistinguishable NOAA records is authoritative, to recover 0.04% of a figure that is itself
+an estimate. The UI change was the right fix instead: `/events/{id}` now returns
+`source_zone_name`, so "Eastern Monmouth" vs "Western Monmouth" is visible rather than
+inferred.
+
 # 3. NOAA Zone-to-County Crosswalk
 A Zone FIPS code and a County FIPS code are completely different systems. If a Blizzard happens in "Zone 015" and you try to map that directly to your Census county data, you will accidentally assign that blizzard to whatever random county happens to have the FIPS code 015. It will corrupt your data.
 

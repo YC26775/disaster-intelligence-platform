@@ -328,3 +328,43 @@ neither the backend's own tests nor `tsc` can see. 22 checks.
 ```bash
 backend/.venv/bin/python scripts/integration_test.py   # needs all three services up
 ```
+
+---
+
+## 10. FEMA rankings (`/rankings/fema`)
+
+A **separate path** from `/rankings`, not extra values in its metric whitelist. The two
+sources do not cross-reference and cover different periods (NOAA 1996+, FEMA declarations
+1959+, PA dollars 1998+), so interleaving them in one endpoint would let a caller compare
+ranks that measure different things. The UI mirrors this with a source toggle.
+
+### Three metrics, deliberately
+
+`fema_declarations` · `fema_pa_obligated` · `fema_avg_pa_per_declaration`
+
+Because a declaration is binary and count alone is misleading: Los Angeles County is #1 by
+count (88) and #5 by dollars; New York County is #1,104 by count (23) and #1 by dollars
+($15.88B). Measured, not assumed.
+
+⚠️ **The average's denominator is `disasters_with_dollars`, not `declarations`.** PA project
+detail starts in 1998 while declarations start in 1959, so dividing by the declaration count
+would understate every county with a long history.
+
+### Disclosures this endpoint ships
+
+- `source_boundary` — FEMA and NOAA ranks are not comparable; no event↔disaster link exists.
+- `count_vs_magnitude` — read the three metrics together, not one alone.
+- `pa_coverage` — dollars exist for 1,626 of 4,602 declared disasters; a `$0` county may
+  simply predate the detail. Separately, 52.9% of PA money is state-scoped with no county.
+
+### Not built, deliberately
+
+**No NOAA↔FEMA taxonomy bridge.** `/meta/incident-types` returns FEMA's own 27 types
+unmapped. The taxonomies are lossy in both directions — FEMA `Biological` (COVID, 6,465
+designations) has no NOAA equivalent, and NOAA Hail/Thunderstorm are almost never declared
+alone — so a bridge would invite comparisons the data cannot support.
+
+**No damage-vs-aid ratio.** Measured and deferred: 15.1% of NOAA damage ($59.0B of $390.7B)
+occurs in county-years with no declaration at all, and with no event↔disaster link there is
+no way to know which events a declaration covered even inside a declared year. The data
+supports an *index*, not a "% of damage covered". See `data_sources_by_view.md`.

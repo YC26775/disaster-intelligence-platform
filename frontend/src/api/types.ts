@@ -17,6 +17,9 @@ export interface Disclosures {
   scope?: string;
   no_combined_total?: string;
   per_capita_warning?: string;
+  source_boundary?: string;
+  count_vs_magnitude?: string;
+  pa_coverage?: string;
   excluded_counties_without_population?: number;
 }
 
@@ -125,6 +128,11 @@ export interface EventDetail {
   deaths: number;
   injuries: number;
   source_cz_type: string;
+  /** NWS forecast zone key, e.g. "NJ014". Null for county-coded and marine events. */
+  source_zone: string | null;
+  /** Human name for that zone, e.g. "Eastern Monmouth". */
+  source_zone_name: string | null;
+  zone_vintage: string | null;
   is_marine: boolean;
   narrative: string | null;
   counties: {
@@ -187,5 +195,34 @@ export interface CompareResponse {
   deltas: { label: string; damage_usd: number; event_count: number; deaths: number }[];
   /** false => one side uses a carried-forward denominator */
   per_capita_comparable: boolean;
+  disclosures: Disclosures;
+}
+
+/** FEMA-sourced ranking row. Separate type from RankingRow on purpose:
+ *  the two sources do not cross-reference, and giving them one shared
+ *  type would invite treating a FEMA rank as a NOAA rank. */
+export interface FemaRankingRow {
+  rank: number;
+  fips: string;
+  county: string;
+  state: string;
+  value: number | null;
+  declarations: number;
+  pa_obligated: number;
+  /** how many of this county's disasters have project-level dollars */
+  disasters_with_dollars: number;
+  ia_declared: number;
+  first_year: number | null;
+  last_year: number | null;
+  population: number | null;
+  lat: number | null;
+  lon: number | null;
+}
+
+export interface FemaRankingsResponse {
+  source: "FEMA";
+  metric: string;
+  filters: Record<string, unknown>;
+  results: FemaRankingRow[];
   disclosures: Disclosures;
 }

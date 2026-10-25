@@ -21,10 +21,12 @@ import { MapContainer, TileLayer, CircleMarker, Tooltip, useMap } from "react-le
 import { useNavigate } from "react-router-dom";
 import { useEffect } from "react";
 import "leaflet/dist/leaflet.css";
-import type { RankingRow } from "../api/types";
-import { metricValue, metricDef } from "../lib/format";
+import type { FemaRankingRow, RankingRow } from "../api/types";
+import { femaMetricDef, femaMetricValue, metricValue, metricDef } from "../lib/format";
 
-function FitBounds({ rows }: { rows: RankingRow[] }) {
+type Row = RankingRow | FemaRankingRow;
+
+function FitBounds({ rows }: { rows: Row[] }) {
   const map = useMap();
   useEffect(() => {
     const pts = rows.filter((r) => r.lat !== null && r.lon !== null)
@@ -34,12 +36,18 @@ function FitBounds({ rows }: { rows: RankingRow[] }) {
   return null;
 }
 
-export function CountyMap({ rows, metric }: { rows: RankingRow[]; metric: string }) {
+export function CountyMap({ rows, metric, source = "noaa" }: {
+  rows: Row[]; metric: string; source?: "noaa" | "fema";
+}) {
   const navigate = useNavigate();
+  const isFema = source === "fema";
+  const def = isFema ? femaMetricDef(metric) : metricDef(metric);
+  const fmt = (r: Row) =>
+    isFema ? femaMetricValue(metric, r.value) : metricValue(metric, r as RankingRow);
   const plottable = rows.filter((r) => r.lat !== null && r.lon !== null && r.value !== null);
   const missing = rows.length - plottable.length;
   const max = Math.max(...plottable.map((r) => Math.abs(r.value!)), 1);
-  const unit = metricDef(metric)?.unit ?? "usd";
+  const unit = def?.unit ?? "usd";
 
   return (
     <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
@@ -61,7 +69,7 @@ export function CountyMap({ rows, metric }: { rows: RankingRow[]; metric: string
             <Tooltip>
               <span className="font-medium">{r.county}, {r.state}</span>
               <br />
-              {metricDef(metric)?.label}: {metricValue(metric, r)}
+              {def?.label}: {fmt(r)}
               <br />
               <span className="text-slate-500">#{r.rank} · click to open</span>
             </Tooltip>
@@ -69,7 +77,7 @@ export function CountyMap({ rows, metric }: { rows: RankingRow[]; metric: string
         ))}
       </MapContainer>
       <p className="border-t border-slate-200 px-3 py-2 text-xs text-slate-500">
-        Circle area is proportional to {metricDef(metric)?.label.toLowerCase()}
+        Circle area is proportional to {def?.label.toLowerCase()}
         {unit === "usd" ? "" : " (a count)"}. Click a county to open its profile.
         {missing > 0 && (
           <> {missing} of {rows.length} not shown — the island-area county-equivalents have

@@ -264,3 +264,78 @@ def test_unattributed_event_reports_no_county_rather_than_vanishing(client):
     orphans = [e for e in rows if e["fips"] is None]
     if orphans:
         assert all(e["county_name"] is None and e["allocation"] is None for e in orphans)
+
+
+# ------------------------------------------------------- FEMA rankings
+def test_fema_rankings_all_three_metrics(client):
+    for m in ("fema_declarations", "fema_pa_obligated", "fema_avg_pa_per_declaration"):
+        body = client.get("/rankings/fema", params={"metric": m, "limit": 5}).json()
+        assert body["source"] == "FEMA"
+        assert len(body["results"]) == 5
+        vals = [r["value"] for r in body["results"]]
+        assert vals == sorted(vals, reverse=True), f"{m} not ordered"
+
+
+def test_fema_count_and_dollars_rank_differently(client):
+    """THE reason all three metrics exist. Los Angeles leads on count,
+    New York County on dollars -- a single number answers neither."""
+    by_count = client.get("/rankings/fema",
+                          params={"metric": "fema_declarations", "limit": 5}).json()
+    by_money = client.get("/rankings/fema",
+                          params={"metric": "fema_pa_obligated", "limit": 5}).json()
+    top_count = {r["fips"] for r in by_count["results"]}
+    top_money = {r["fips"] for r in by_money["results"]}
+    assert top_count != top_money, "count and dollars give the same ranking"
+
+
+def test_fema_rankings_reach_before_1996(client):
+    """FEMA declarations start in 1959 -- 37 years NOAA cannot see."""
+    body = client.get("/rankings/fema",
+                      params={"metric": "fema_declarations", "year_from": 1959,
+                              "year_to": 1995, "limit": 5}).json()
+    assert body["results"]
+    assert all(r["first_year"] < 1996 for r in body["results"])
+
+
+def test_fema_rankings_reject_unknown_metric(client):
+    assert client.get("/rankings/fema", params={"metric": "nope"}).status_code == 422
+
+
+def test_fema_rankings_carry_source_boundary_disclosure(client):
+    d = client.get("/rankings/fema", params={"limit": 3}).json()["disclosures"]
+    assert "source_boundary" in d and "count_vs_magnitude" in d and "pa_coverage" in d
+
+
+def test_fema_incident_filter_narrows(client):
+    allt = client.get("/rankings/fema", params={"limit": 1}).json()["results"][0]
+    hurr = client.get("/rankings/fema",
+                      params={"incident_type": "Hurricane", "limit": 1}).json()["results"][0]
+    assert hurr["declarations"] <= allt["declarations"]
+
+
+def test_meta_incident_types(client):
+    body = client.get("/meta/incident-types").json()
+    assert "Hurricane" in body["incident_types"]
+    assert len(body["incident_types"]) > 10
+
+
+def test_event_detail_carries_the_nws_zone_name(client):
+    """Two Sandy Coastal Flood events hit Monmouth County NJ on the same
+    day with the same $5.00B estimate. They are DIFFERENT forecast zones,
+    not a duplicate record, and the zone name is the only field that
+    distinguishes them."""
+    east = client.get("/events/416946").json()
+    west = client.get("/events/416948").json()
+    assert east["source_zone"] == "NJ014"
+    assert west["source_zone"] == "NJ013"
+    assert east["source_zone_name"] == "Eastern Monmouth"
+    assert west["source_zone_name"] == "Western Monmouth"
+    # same county, same day, same damage -- only the zone differs
+    assert east["property_damage_usd"] == west["property_damage_usd"]
+    assert {c["fips"] for c in east["counties"]} == {c["fips"] for c in west["counties"]}
+
+
+def test_county_coded_event_has_no_zone(client):
+    ev = client.get("/events/314662").json()
+    assert ev["source_cz_type"] == "C"
+    assert ev["source_zone"] is None and ev["source_zone_name"] is None

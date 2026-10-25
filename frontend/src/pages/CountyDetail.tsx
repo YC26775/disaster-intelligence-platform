@@ -14,6 +14,7 @@ import {
 } from "recharts";
 import { useCounty } from "../api/hooks";
 import { DataState } from "../components/DataState";
+import { EventModal } from "../components/EventModal";
 import { DisclosurePanel } from "../components/Disclosure";
 import { dateOnly, num, usd } from "../lib/format";
 
@@ -44,7 +45,16 @@ export function CountyDetail() {
   const q = useCounty(fips);
   const d = q.data;
   const [breakdown, setBreakdown] = useState<(typeof BREAKDOWNS)[number]["key"]>("damage_usd");
+  const [openEvent, setOpenEvent] = useState<number | null>(null);
   const chart = BREAKDOWNS.find((b) => b.key === breakdown)!;
+
+  // Sort once and reuse, so bars, colours and labels all come from the
+  // same array. Categories with nothing to show for the CURRENT measure
+  // are dropped -- Monmouth has six categories at $0 damage, which took
+  // up half the axis and pushed real bars out of the visible area.
+  const sortedCats = (d?.storms.by_category ?? [])
+    .filter((c) => Number(c[breakdown]) > 0)
+    .sort((a, b) => Number(b[breakdown]) - Number(a[breakdown]));
 
   return (
     <div>
@@ -122,17 +132,25 @@ export function CountyDetail() {
                       ))}
                     </div>
                   </div>
-                  <ResponsiveContainer width="100%" height={280}>
-                    <BarChart
-                      data={[...d.storms.by_category].sort(
-                        (a, b) => (b[breakdown] as number) - (a[breakdown] as number))}
-                      layout="vertical" margin={{ left: 20, right: 10 }}>
+                  {/* Height scales with the number of categories.
+                      FIXED at 280px, Recharts silently DROPPED y-axis
+                      labels that would not fit: Monmouth County NJ has
+                      12 categories and showed only 6 names, including no
+                      label on its largest bar (Flood, $10.0B). interval={0}
+                      forces every tick to render; the dynamic height
+                      gives them room so they do not overlap instead. */}
+                  <ResponsiveContainer width="100%" height={Math.max(220, sortedCats.length * 30)}>
+                    <BarChart data={sortedCats} layout="vertical" margin={{ left: 20, right: 16 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                       <XAxis type="number" tick={{ fontSize: 11 }} tickFormatter={(v) => chart.fmt(v)} />
-                      <YAxis type="category" dataKey="category" width={110} tick={{ fontSize: 11 }} />
+                      <YAxis type="category" dataKey="category" width={120}
+                             tick={{ fontSize: 11 }} interval={0} />
                       <Tooltip formatter={(v: number) => chart.fmt(v)} />
+                      {/* Cells iterate the SORTED array. Iterating the
+                          unsorted one coloured bars by their original
+                          position, so colours did not track the bars. */}
                       <Bar dataKey={breakdown}>
-                        {d.storms.by_category.map((_, i) => (
+                        {sortedCats.map((_, i) => (
                           <Cell key={i} fill={PALETTE[i % PALETTE.length]} />
                         ))}
                       </Bar>
@@ -156,19 +174,33 @@ export function CountyDetail() {
                     <thead className="border-b border-slate-200 bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
                       <tr>
                         <th className="px-3 py-2">Costliest events</th>
+                        <th className="px-3 py-2 hidden sm:table-cell">Event ID</th>
                         <th className="px-3 py-2">Date</th>
                         <th className="px-3 py-2 text-right">Damage</th>
-                        <th className="px-3 py-2 text-right hidden sm:table-cell">Share</th>
+                        <th className="px-3 py-2 text-right hidden md:table-cell">Share</th>
+                        <th className="px-3 py-2 w-10" />
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {d.storms.top_events.map((e) => (
-                        <tr key={e.event_id}>
+                        <tr key={e.event_id} className="cursor-pointer hover:bg-slate-50"
+                            onClick={() => setOpenEvent(e.event_id)}>
                           <td className="px-3 py-2 font-medium text-slate-800">{e.event_type}</td>
+                          <td className="px-3 py-2 hidden sm:table-cell">
+                            <button onClick={(ev) => { ev.stopPropagation(); setOpenEvent(e.event_id); }}
+                                    className="font-mono text-xs text-slate-500 hover:text-slate-900 hover:underline">
+                              {e.event_id}
+                            </button>
+                          </td>
                           <td className="px-3 py-2 tabular-nums text-slate-600">{dateOnly(e.date)}</td>
                           <td className="px-3 py-2 text-right tabular-nums">{usd(e.property_damage_usd)}</td>
-                          <td className="px-3 py-2 text-right tabular-nums text-slate-500 hidden sm:table-cell">
+                          <td className="px-3 py-2 text-right tabular-nums text-slate-500 hidden md:table-cell">
+                            {/* share < 100% means the event spanned several
+                                counties and this is only this county's slice */}
                             {(e.allocation * 100).toFixed(0)}%
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            <span className="text-xs text-slate-400">view</span>
                           </td>
                         </tr>
                       ))}
@@ -210,6 +242,8 @@ export function CountyDetail() {
           )}
         </DataState>
       </div>
+
+      <EventModal eventId={openEvent} onClose={() => setOpenEvent(null)} />
     </div>
   );
 }

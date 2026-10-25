@@ -159,6 +159,37 @@ check("useCompare    categories mode", lambda: keys(
     get("/compare", **{"mode":"categories","sides":"Flood&sides=Tornado","year_from":2015,"year_to":2020}),
     "a", "b", "delta"))
 
+print("--- Rankings: FEMA source ---")
+check("useFemaRankings  declarations", lambda: (
+    lambda d: (keys(d, "source", "metric", "results", "disclosures"),
+               keys(d["results"][0], "rank", "fips", "county", "state", "value",
+                    "declarations", "pa_obligated", "disasters_with_dollars",
+                    "first_year", "last_year", "lat", "lon")))(
+    get("/rankings/fema", metric="fema_declarations", limit=5)))
+check("useFemaRankings  pa dollars rank differently than count", lambda: (
+    lambda a, b: (_ for _ in ()).throw(AssertionError("identical rankings")) if a == b else None)(
+    [r["fips"] for r in get("/rankings/fema", metric="fema_declarations", limit=5)["results"]],
+    [r["fips"] for r in get("/rankings/fema", metric="fema_pa_obligated", limit=5)["results"]]))
+check("useFemaRankings  pre-1996 range works", lambda: (
+    lambda d: (_ for _ in ()).throw(AssertionError("no pre-1996 rows")) if not d["results"] else None)(
+    get("/rankings/fema", metric="fema_declarations", year_from=1959, year_to=1995, limit=5)))
+check("useIncidentTypes /meta/incident-types", lambda: (
+    lambda d: (_ for _ in ()).throw(AssertionError("missing Hurricane"))
+    if "Hurricane" not in d["incident_types"] else None)(get("/meta/incident-types")))
+check("useCounty     12-category county renders all labels", lambda: (
+    lambda d: (_ for _ in ()).throw(AssertionError("expected >=10 categories"))
+    if len(d["storms"]["by_category"]) < 10 else None)(get("/counties/34025")))
+
+check("CountyDetail  top_events carry a resolvable event_id", lambda: (
+    lambda ev: keys(get(f"/events/{ev['event_id']}"), "event_id", "event_type", "counties"))(
+    get("/counties/34025")["storms"]["top_events"][0]))
+check("FEMA avg uses the dollars denominator, not declarations", lambda: (
+    lambda r: (_ for _ in ()).throw(AssertionError(
+        f"avg {r['value']:.0f} != pa/{r['disasters_with_dollars']}"))
+    if r["disasters_with_dollars"] and
+       abs(r["value"] - r["pa_obligated"] / r["disasters_with_dollars"]) > 1 else None)(
+    get("/rankings/fema", metric="fema_avg_pa_per_declaration", limit=1)["results"][0]))
+
 print()
 print(f"{'ALL PASSED' if not fails else 'FAILURES: ' + ', '.join(fails)}")
 sys.exit(1 if fails else 0)

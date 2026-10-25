@@ -90,3 +90,32 @@ export function metricValue(
 
 export const YEAR_MIN = 1996;
 export const YEAR_MAX = 2026;
+
+/**
+ * FEMA metrics. Kept in a SEPARATE table from METRICS because the two
+ * sources do not cross-reference and have different valid year ranges.
+ *
+ * All three are offered together deliberately: a declaration is binary,
+ * so count measures how OFTEN a county gets federal involvement while
+ * dollars measure how MUCH. Los Angeles ranks #1 by count and #5 by
+ * dollars; New York County ranks #1,104 by count and #1 by dollars.
+ * Either number alone is misleading.
+ */
+export const FEMA_METRICS = [
+  { key: "fema_declarations", label: "Declarations", unit: "count" as const,
+    hint: "How many times this county was included in a federal disaster declaration. Binary — it records that aid was authorised, not how much." },
+  { key: "fema_pa_obligated", label: "Federal PA obligated", unit: "usd" as const,
+    hint: "Public Assistance dollars obligated to this county: public infrastructure, debris removal, emergency work. Not household aid." },
+  { key: "fema_avg_pa_per_declaration", label: "Average PA per disaster", unit: "usd" as const,
+    hint: "Dollars divided by the disasters that actually have project detail — distinguishes many small declarations from a few catastrophic ones." },
+] as const;
+
+export const femaMetricDef = (key: string) => FEMA_METRICS.find((m) => m.key === key);
+
+export function femaMetricValue(metric: string, value: number | null): string {
+  if (value === null) return "—";
+  return femaMetricDef(metric)?.unit === "usd" ? usd(value) : num(value, 0);
+}
+
+/** FEMA declarations begin in 1959; NOAA's standard taxonomy in 1996. */
+export const FEMA_YEAR_MIN = 1959;
