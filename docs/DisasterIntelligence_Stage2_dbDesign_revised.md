@@ -1,8 +1,4 @@
-# CS411 Stage 2 Report — Disaster Intelligence Platform (Revised)
-
-## Corrections applied in this revision
-
-The original design was strong on normalization and correctly avoided a NOAA↔FEMA row-level join. The changes below fix places where a **single, static county-FIPS foreign key** was forced to carry geography it cannot represent (codes that change over time, supra-county events, and statewide declarations), plus the NULL-vs-zero damage issue.
+# CS411 Stage 2 Report — Disaster Intelligence Platform
 
 | # | Issue | Severity | Correction |
 | :-- | :-- | :-- | :-- |
@@ -228,14 +224,6 @@ classDiagram
         +decimal TotalObligatedUSD
         +decimal MitigationUSD
     }
-    class AiQueryLog {
-        +int QueryID [PK]
-        +text QuestionText
-        +text GeneratedSQL
-        +varchar Status
-        +int LatencyMs
-        +datetime CreatedAt
-    }
     State "1" --> "1..*" County : contains (1-to-Many)
     County "1" --> "0..*" CountyFipsCrosswalk : canonical target of (1-to-Many)
     County "1" --> "0..*" CountyDemographic : has population vintages (1-to-Many)
@@ -256,7 +244,7 @@ classDiagram
     County "1" --> "0..*" FemaPaCountyObligation : receives federal dollars (1-to-Many)
 ```
 
-> `AiQueryLog` is a standalone application entity (no FK relationships); it records every natural-language query submitted to the AI Disaster Analyst. `CountyFipsCrosswalk` is an ETL-support entity that maps every historical or variant FIPS code observed in NOAA/FEMA to the current canonical `County.FIPS`. `FemaAreaDesignation` holds the FEMA designations that have **no county** — statewide declarations and tribal/reservation areas — so that `FemaCountyDesignation.FIPS` can be `NOT NULL` and act as a true junction between `FemaDisaster` and `County`.
+> `CountyFipsCrosswalk` is an ETL-support entity that maps every historical or variant FIPS code observed in NOAA/FEMA to the current canonical `County.FIPS`. `FemaAreaDesignation` holds the FEMA designations that have **no county** — statewide declarations and tribal/reservation areas — so that `FemaCountyDesignation.FIPS` can be `NOT NULL` and act as a true junction between `FemaDisaster` and `County`.
 >
 > **The three cost entities are deliberately separate from the designation entities.** A designation is an *administrative act* (this county was declared eligible); an obligation is *money actually committed*. They have different grains, different coverage and different refresh cycles, and the same disaster can designate 254 counties while obligating project dollars in 63 of them. Merging them would force NULL money columns onto every designation row and make "FEMA never published financials for this disaster" indistinguishable from "FEMA obligated nothing" — see corrections #30 and #33.
 >
