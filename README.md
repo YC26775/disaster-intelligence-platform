@@ -2,9 +2,9 @@
 
 ## Overview
 
-A cloud-native disaster analytics platform built using AWS, Apache Spark, PostgreSQL, React, and AI-powered analytics.
+A cloud-native disaster analytics platform built using AWS, PostgreSQL, FastAPI and React.
 
-The system integrates historical disaster datasets from NOAA, FEMA, and the U.S. Census to provide advanced disaster intelligence through interactive dashboards and natural language querying.
+The system integrates historical disaster datasets from NOAA, FEMA, and the U.S. Census, reconciling them onto a canonical county key so they can be analysed together through interactive dashboards.
 
 ## Objectives
 
@@ -41,8 +41,6 @@ Data Engineering:
 - AWS Glue
 - Athena
 
-AI:
-- Amazon Bedrock (planned)
 
 ## Current Status
 

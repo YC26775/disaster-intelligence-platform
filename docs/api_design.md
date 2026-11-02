@@ -1,12 +1,12 @@
 # API Design — Disaster Intelligence Platform
 
 > **Scope.** This document is the contract between the database and the API layer
-> (ROADMAP Phase 3 / EPIC 4). It exists because **the database encodes several rules that a
+> It exists because **the database encodes several rules that a
 > naive query will silently violate** — producing answers that look plausible, pass every
 > type check, and are wrong. Read §1 before writing a single endpoint.
 >
-> Schema itself lives in `DisasterIntelligence_Stage2_dbDesign_revised.md`; the reasoning
-> behind each data decision lives in `Data_integration_challenges.md`.
+> Schema itself lives in [`database_design.md`](database_design.md); the reasoning behind
+> each data decision lives in [`data_integration_challenges.md`](data_integration_challenges.md).
 
 ---
 
@@ -265,17 +265,17 @@ local database. See `backend/README.md` to run it.
 
 | decision | rationale |
 | :-- | :-- |
-| **Directory is `backend/`, not `api/`** | ROADMAP's repo tree said `api/`, but `backend/` already existed in the repo. Creating a parallel `api/` would leave two homes for the same code. ROADMAP updated to match reality. |
+| **Directory is `backend/`, not `api/`** | The original plan said `api/`, but `backend/` already existed in the repo. Creating a parallel `api/` would leave two homes for the same code. |
 | **Analytics endpoints read `county_year_summary`, not `county_year_metrics`** | The view's ratios are per `(fips, year, category)` row. Rankings aggregate *across* years, so they must recompute the ratio from summed numerator ÷ population — using the view's precomputed ratio would average ratios, which is wrong. The view remains correct for single-row reads. |
 | **`metric` is a whitelist dict** | It selects an `ORDER BY` expression, so it changes SQL *structure* and can never be a bound parameter. A dict lookup makes an unknown value a 422 instead of an injection surface. |
 | **Connections are `read_only = True`** | The API never writes. Declaring it means a stray write fails loudly rather than mutating the serving database. |
 | **Disclosures are returned in the payload** | §3–§5 caveats travel with the numbers rather than living only in this document, which a frontend developer may never open. |
 | **`exact_population_only` query flag added** | Lets a caller demand published denominators only, instead of re-deriving the `populationbasis` rule client-side. |
 
-### 8.2 Endpoints added beyond the ROADMAP list
+### 8.2 Endpoints added beyond the original plan
 
-ROADMAP EPIC 4 specified `/events`, `/rankings`, `/trends`, `/compare`, `/counties/{fips}`,
-`/health`. Three more proved necessary:
+The original plan specified `/events`, `/rankings`, `/trends`, `/compare`,
+`/counties/{fips}` and `/health`. Three more proved necessary:
 
 - **`GET /meta/coverage`** — computes §3's exclusions live, so the frontend renders the
   caveat from data instead of hardcoding a footnote that silently goes stale.

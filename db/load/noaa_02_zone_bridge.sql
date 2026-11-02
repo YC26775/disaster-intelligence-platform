@@ -219,7 +219,7 @@ ANALYZE _zone_ev;
 -- which is wrong for damage and casualties (both concentrate where people
 -- are). Area- or population-weighting would be more faithful; the
 -- allocation column exists so that can be swapped without touching any
--- consumer. See docs/Data_integration_challenges.md.
+-- consumer. See docs/data_integration_challenges.md.
 -- ---------------------------------------------------------------------
 INSERT INTO storm_event_county (eventid, fips, allocation, allocationmethod, zoneresolution)
 SELECT v.eventid, x.fips, 1.0 / k.n_counties, 'equal', 'direct'

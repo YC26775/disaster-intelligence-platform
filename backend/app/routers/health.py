@@ -1,6 +1,6 @@
 """Liveness + readiness.
 
-ROADMAP EPIC 4 AC: '/health returns 200 with DB connectivity check'.
+Requirement: /health returns 200 with a real DB connectivity check.
 A health check that does not touch the database is a lie -- the process
 can be perfectly alive while every endpoint 500s.
 """

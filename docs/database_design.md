@@ -1,77 +1,15 @@
-# CS411 Stage 2 Report — Disaster Intelligence Platform
+# Database Design — Disaster Intelligence Platform
 
-| # | Issue | Severity | Correction |
-| :-- | :-- | :-- | :-- |
-| 1 | FIPS built by zero-pad + validated against a single-vintage `County` table; historical/renamed codes (CT planning regions, Shannon→Oglala Lakota `46113`→`46102`, Miami-Dade `12025`→`12086`, VA independent cities) would be silently quarantined as "FIPS failures." | **Critical** | Added `CountyFipsCrosswalk`. ETL resolves every raw code to a canonical FIPS **before** validation, so historical events resolve instead of being dropped. `County` is the canonical union dimension, not a one-vintage snapshot. |
-| 2 | `DAMAGE_PROPERTY`/`DAMAGE_CROPS` empty string `""` disposition unspecified; columns `NOT NULL`. Parsing `""`→`0` conflates "not recorded" with "zero damage" and corrupts `AVG`/per-capita. | **Critical** | `PropertyDamageUSD`/`CropDamageUSD` are **nullable**; ETL maps `""`→`NULL`, keeping `NULL` distinct from `0`. |
-| 3 | **[SUPERSEDED by #20 / #28]** Zone events (`CZ_TYPE='Z'`) mapped to a single county FIPS, but a zone spans many counties and `EventID` is the sole PK (no fan-out possible) → one county absorbs 100% of a multi-county event's damage. | **Critical** | `StormEvent.FIPS` is **nullable**; populated only when `CZ_TYPE='C'`. Zone events retained with `NULL` FIPS + `SourceCZType`, excluded from county-level aggregates, with the coverage bias disclosed. |
-| 4 | FEMA statewide designations (county code `000`) mapped to a "pseudo-county," polluting the `County` dimension and breaking the demographics join. | **Major** | `FemaCountyDesignation.FIPS` is **nullable** + an `IsStatewide` flag; natural key uses `DesignatedArea` (always populated). |
-| 5 | NOAA scoped to 1996+, but ACS 5-year vintages only exist ~2009+, leaving per-capita undefined for 1996–2008. | **Major** | Documented per-capita coverage limit; `CountyDemographic` gains a `Source` discriminator so decennial census (2000/2010) can supplement ACS for earlier years. |
-| 6 | `EpisodeID` as a `NOT NULL` FK fails to load any event missing an episode id. | **Minor** | `EpisodeID` is nullable. |
-| 7 | FEMA range (1953+) vs NOAA range (1996+) mismatch for cross-source "declaration trigger" analysis. | **Minor** | Documented; cross-source features may filter FEMA to 1996+. |
-
-**Unchanged because already correct:** the 3NF decomposition and its FD analysis; the absence of any direct NOAA↔FEMA join (they relate only through the shared `County` dimension and at aggregate grain); exclusion of derived aggregates from the normalized core; `AiQueryLog`; the "join on FIPS, never on names" principle; and the 1996 NOAA floor.
-
----
-
-## Revision 2 — corrections from validation against loaded data
-
-The revision above was reasoned from the source documentation. The corrections below were found by testing the design against the **actual loaded rows** in the local Postgres instance. Every figure cited is measured, not estimated.
-
-The corrections arrived in four waves, and the order matters — several were only visible once the previous wave was fixed:
-
-| wave | # | found by | scale at the time |
-| :-- | :-- | :-- | --: |
-| 1 | #8–#18 | loading NOAA **1996 alone** + all of FEMA and Census | 48,534 events |
-| 2 | #19–#21 | loading **all 31 NOAA years** | 1,803,985 rows |
-| 3 | #22–#27 | auditing territories and Puerto Rico | 96,610 demographic rows |
-| 4 | **#28–#33** | auditing **what was still unattributed**, then loading FEMA dollars | 1,801,528 events · 847,001 PA projects |
-
-Final loaded scale: **1,801,528 storm events · 5,214 disasters · 96,610 county-year population rows · 847,001 PA project worksheets.**
-
-| # | Issue | Severity | Correction |
-| :-- | :-- | :-- | :-- |
-| 8 | `UNIQUE(DisasterNumber, DesignatedArea)` **fails on real data** — 21 violating groups / 49 rows. `DesignatedArea` is not unique within a disaster because township names repeat across counties (disaster 4527 designates "Lincoln (Township of)" in six different SD counties). | **Critical** | `FemaCountyDesignation` regrained to **one row per disaster × county**, keyed `PRIMARY KEY (DisasterNumber, FIPS)`. The surrogate `DesignationID` is dropped — the natural key *is* the grain, and enforcing it in the database is what makes the grain non-violable. |
-| 9 | `fipsCountyCode = '000'` was treated as "statewide". It is not: of 1,598 such rows, only **464** are genuinely `Statewide`; the other **1,134** are **tribal/reservation** designations across 358 distinct areas (Navajo Nation, Colville Indian Reservation, Oglala Sioux Tribe, …). Flagging them `IsStatewide = true` would badly inflate any statewide-assistance metric. | **Critical** | Statewide is `fipsCountyCode = '000' AND placeCode = '0'`. Non-county designations moved to a separate `FemaAreaDesignation` relation with an explicit `AreaKind` (`'statewide'` \| `'sub_state'`) instead of a boolean, so the second category is named rather than inferred from a NULL plus a false flag. The sub-state bucket is overwhelmingly tribal/reservation but is deliberately **not** labelled `'tribal'`: FEMA supplies no area-level tribal flag (`tribalRequest` is disaster-level — the same reservation appears under both values), and a few rows are not tribal at all ("Aleutian Islands (Census Subarea)", "Palau Island (State)"). |
-| 10 | NOAA `CZ_TYPE = 'C'` rows can carry a **zone number that collides with a real county FIPS**, resolving "successfully" to the wrong county. In Oklahoma 1996: 1,921 correct, 26 quarantined, and **28 silently mis-resolved** (`40025` labelled `OKLAHOMA` resolves to Cimarron County). A resolution-success check cannot detect this class. | **Critical** | ETL adds a **code↔name agreement check** after crosswalk resolution: if `CZ_NAME` does not match `County.CountyName` for the resolved FIPS, quarantine with reason `NAME_CODE_MISMATCH`. Resolution success is necessary but not sufficient. |
-| 11 | **[RESOLVED by #20 / #28 — the NWS file was located and loaded]** Zone exclusion was documented as a "coverage bias." Measured, it removes **entire disaster categories** from county grain: in 1996, Hurricane (Typhoon), Tropical Storm, Winter Storm, Blizzard, Ice Storm, Heavy Snow, Drought, Heat, Cold/Wind Chill, High Wind, Dense Fog, High Surf and Frost/Freeze are **100% zone-coded** — 20,934 of 48,534 events (43%) and 280 of 522 deaths (54%). A county hurricane ranking would return nothing. | **Major** | Exclusion retained as the default (a zone cannot be attributed to one county), but the bias is restated as a **feature-blocking limitation**, not a footnote. Resolving it requires the NWS Public Zone→County Correlation file; until then, affected categories must be surfaced as unavailable at county grain rather than silently empty. |
-| 12 | `CountyDemographic.Source` was specified as `'ACS5' \| 'Decennial'`. The loaded data uses **Census PEP vintages**, and per-capita is available from **1996**, not 2009. | **Major** | `Source` documented as the four loaded PEP-era tags. Correction #5 above (per-capita undefined 1996–2008) is **superseded** — that gap is closed. |
-| 13 | Puerto Rico has 78 rows in `County` and **zero rows in `CountyDemographic` for every year**, so per-capita is undefined for all of PR. Separately, NOAA codes PR as `STATE_FIPS = 99` (not 72), so its 111 events resolve to nothing. | **Major** | Documented as a known coverage gap. PR municipio estimates exist in the PEP files and should be loaded; NOAA PR rows are quarantined pending a name-based crosswalk. |
-| 14 | `State` contains AS, GU, MP, UM, VI but `County` contains **no counties for any of them** (the Gazetteer source excludes them), while FEMA carries 349 rows for those areas plus MH, FM and PW — codes that are not in `State` at all. | **Major** | Territory scope made explicit rather than accidental. FEMA rows for non-`County` geography are quarantined by design; an FK from designation to `State` is deliberately **not** used for the raw state code. |
-| 15 | `DAMAGE_PROPERTY`/`DAMAGE_CROPS` disposition covered `""` but not a literal `"0"`. There are 324 property and 845 crop rows with a bare `"0"` — a **recorded zero**, the opposite of unrecorded. One malformed value (`"0T"`) also exists. | **Minor** | Parsing rule stated in both directions: `"" → NULL`, `"0" → 0`. Unparseable values are quarantined, not coerced. |
-
-| 16 | Correction #10 said "quarantine on name mismatch." Implemented that way it **throws away real events for a coding defect**: the affected rows carry clean, unambiguous county names. | **Major** | Mismatch triggers a **Tier-4 fallback**: look the name up within the same state and accept it **only** when exactly one county matches. Across all 31 years this recovers **257 events** — 169 that would have been quarantined outright and **88 that would have loaded silently onto the wrong county**. Because a name-derived county is weaker evidence than a code-derived one, `StormEvent` gains **`FipsSource`** (`'code'` \| `'name'` \| `'none'`) so the two are never conflated downstream. Ambiguous or zero matches still quarantine (39 rows, all genuine zone names matching no county). |
-| 16b | The zone-number-collision bug was believed to be Oklahoma-specific. Running the name-agreement check over all 31 years shows it is **not**: **Georgia is worse than Oklahoma** — 58 silently mis-resolved events across **47 distinct counties**, versus Oklahoma's 28 across 14. Illinois and Virginia have one each. | **Major** | Nothing further to change — the Tier-3/Tier-4 mechanism already catches all four states. Recorded here because the earlier "Oklahoma bug" framing understated the blast radius, and because it is direct evidence that a single-state or single-year sample cannot bound this class of defect. |
-| 17 | `BEGIN_DATE_TIME`/`END_DATE_TIME` were specified as "parsed to UTC datetimes". Two problems: the text column carries a **2-digit year** (`29-OCT-96`), ambiguous across 1996–2025; and `CZ_TIMEZONE` is a bare abbreviation (`CST`) in older files and offset-bearing (`CST-6`) in newer ones, with no DST indicator — so a UTC conversion would bake in an unverifiable assumption. | **Major** | Timestamps are built from the **integer** `BEGIN_YEARMONTH`/`DAY`/`TIME` columns (verified identical to the text column on all 48,534 rows of 1996) and stored as **local `TIMESTAMP`** with `CzTimezone` retained alongside. This is lossless — UTC remains derivable — and it makes "events in 1996" match NOAA's own published counts, which are keyed on local time. |
-| 18 | The event taxonomy was assumed fixed at "~48 labels". 1996 alone uses 34, and NOAA has renamed labels over the years (`Landslide` → `Debris Flow`). A loader that requires every label to be pre-seeded would reject real events over a taxonomy gap. | **Minor** | `event_type` is seeded with the full standardised list plus known legacy spellings; unseeded labels are **auto-registered** with category `'Unclassified'` so events still load, and `verify/noaa.sql` **fails** while any `'Unclassified'` row exists. A taxonomy gap is loud, not lossy. |
-
-| 19 | `CZ_TYPE` was assumed binary, `'C'` or `'Z'`. Across the full 1996–2026 range there is a **third value, `'M'` (marine zone)** — 7,513 rows, none of which exist in the 1996 file the design was validated against. Treating anything non-`'C'`/`'Z'` as unresolvable quarantined every one of them. | **Major** | `SourceCZType` accepts `'C' \| 'Z' \| 'M'`. Marine rows are retained with `FIPS = NULL` exactly like forecast zones — a marine zone spans water no county represents. The county-exclusion constraint is now "only `'C'` may carry a county" rather than an enumeration of the non-county types, so a fourth value cannot silently break it. Marine rows also carry NOAA pseudo-state codes (`81`–`95`: `GULF OF MEXICO`, `LAKE ERIE`, …) that are absent from `State`; no FK is asserted, so this is harmless. |
-
-| 20 | Zone (`CZ_TYPE='Z'`) events were retained with `FIPS NULL` and excluded from county grain, removing 729,555 events (41%) and making Drought, Heat and Winter effectively unusable per-county. The documented remedy — "explode Z into one row per county" — is **wrong**: `EventID` is `StormEvent`'s PK so N rows cannot share it, and copying damage to N counties would make national totals N× too large. | **Major** | Added `ZoneCountyCrosswalk` (from the NWS Zone-County Correlation file) and a **bridge** `StormEventCounty(EventID, FIPS, Allocation)`. `StormEvent` keeps one row per event with measures stored once; multiplicity and weights live in the bridge. County queries read `SUM(measure × Allocation)`; national totals read `StormEvent` and cannot double-count. Allocation is **equal (1/N)** for MVP — a stated simplification, mitigated by 89% of zones overlapping exactly one county. `StormEvent` also gains `SourceZone` so the curated layer never has to reach into `raw`. |
-| 21 | Applying a **current** zone file to 1996 events assumes zone numbers mean the same thing across 30 years. I first assessed this as unmeasurable. It is partly measurable. | **Major** | Two findings from data, not intuition: coverage does **not** decay with age (1996 resolves at 87.3%, 2017 at 74.6%), so the residual is not accumulating drift; and drift is **detectable via zone name** — 91.8% of resolvable zone events have `CZ_NAME` matching the file's `ZoneName` exactly, 3.6% on prefix, and the **4.6% that disagree are quarantined** as `ZONE_NAME_MISMATCH` instead of attributed. Residual unfixable case: a zone redrawn while keeping its name. Disclosed via `CrosswalkVintage` on every crosswalk row. |
-
-| 22 | `CountyDemographic` had **zero Puerto Rico rows in every year** — per-capita undefined for all 78 municipios. Cause: Census publishes PR municipios in products separate from the `co-est*` county files, and the loaders read only the latter. Correction #13 recorded this as a gap; it is now closed. | **Major** | Added `census_03b_pr.sql` loading four PR-specific products under the *same* vintage ownership as the mainland (2,340 rows). Verified against published totals: 1999 = 3,889,507 · 2000 = 3,810,605 · 2010 = 3,721,525. |
-| 23 | Census publishes **no annual PR municipio series for the 1990s** (verified: one file in `municipios/totals/`, and `intercensal/st-co/` stops at FIPS 56). `pr-99-1.txt` carries only the April 1990 census and the July 1999 estimate, so 1996–1998 do not exist in any published form. | **Major** | 1999 loads as published. 1996–1998 are **geometrically interpolated** between the two endpoints and carry `Source = 'PR-99-1-INT'` — the only modelled values in the database. The `-INT` suffix is a contract: consumers exclude them with `source NOT LIKE '%-INT'`, and `verify/census.sql` asserts no other source is ever interpolated. The 1999→2000 drop of −2.0% is a real postcensal/intercensal seam, disclosed like the mainland's +2.9%. |
-| 24 | 5,194 NOAA Puerto Rico events quarantined as `UNMAPPED_FIPS`. The defect was in the **state** code, not the county: NOAA numbers territories its own way (PR = 99, VI = 96, AS = 97, GU = 98) while the dimension knows PR as 72, so every state-keyed lookup missed. | **Major** | Added `noaa_state_crosswalk`, exceptions-only like `CountyFipsCrosswalk`. **The county code is deliberately NOT remapped** — `raw5` keeps `99011`, which resolves to nothing, because NOAA's `cz_fips` for PR is an internal pseudo-zone number and rebuilding it as `72011` would produce a real but *wrong* municipio: exactly the Oklahoma failure. The canonical state feeds only the evidence-based name lookup. Marine pseudo-states (81–95) are excluded — they are water, not states. |
-| 25 | `etl.reject_rows` was **append-only** (`INSERT ... ON CONFLICT DO NOTHING`). An event that used to fail and now succeeds kept its stale reject row for ever, so the quarantine would have permanently over-reported by 5,194 after the PR fix. | **Major** | Both fact loaders now `DELETE FROM etl.reject_rows WHERE sourcesystem = ...` before rebuilding. The reject table is derived like everything else downstream of `raw`: it must reflect the current loader, not the union of every loader that ever ran. |
-
-| 26 | Correction #14 left territory scope undecided. Decided: **AS/GU/MP/VI are U.S. territories and are loaded** (13 county-equivalents seeded, corroborated by two independent federal sources), while **MH/FM/PW are sovereign nations under Compacts of Free Association and are out of scope permanently** — no Census county, FIPS or population exists for them and none ever will. | **Major** | 266 of 349 quarantined FEMA designations recovered across 98 disasters. Remaining 83 are out of scope by design: MH 50, FM 27, plus 6 rows of `69010`, a CNMI **territory-wide aggregate** that appears alongside all four real municipalities in every one of its disasters and would double-count the territory. |
-| 27 | Island-area population: Census runs the Island Areas Censuses **decennially only** and conducts no ACS or PEP there (verified). No annual series exists. | **Major** | `CountyDemographic` deliberately holds **zero rows for all 13**. Event counts, declaration counts and damage totals work normally; **per-capita is undefined** and must be surfaced as unavailable rather than returned blank. Loading the three decennial counts as published figures is the documented future improvement — deliberately not interpolated, since three points across 30 years is a far weaker claim than PR's two-endpoint case. |
-
-| 28 | The zone corroboration gate from #21 compared **raw text**, so it read a **notation** difference as a **disagreement**. NOAA writes `S & SE GRAND / W CENTRAL & SW BOULDER`; NWS writes `South and Southeast Grand/West Central and Southwest Boulder`. Same zone. 2,849 events quarantined on `CO034` alone. Separately, NWS sometimes **renumbers** a zone while keeping its name, so live zones quarantined as `ZONE_UNMAPPED`. | **Major** | Added `etl.zone_name_key()` (migration `006`), which expands directional abbreviations before comparing, and split the gate into three tiers recorded in `StormEventCounty.ZoneResolution`: `'direct'` (raw names agree, the #21 rule unchanged, 577,844), `'normalized'` (agree after expansion, 3,552), `'renumbered'` (number absent, name maps to exactly **one** zone in the state, 15,118). **18,670 events recovered; land-only county coverage 93.83% → 94.90%.** Two looser rules were measured and **rejected**: substring containment (+8,871) would mis-attribute every zone **split**, since `Boulder` ⊂ `Boulder and Jefferson` while the county set genuinely changed; prefix-8 on expanded names (+17) collides once expansion makes many names start `NORTHEAST…`. The normaliser changes how a name is *spelled*, never how much difference counts as a *match*. Verified: normalisation collapses **zero** distinct zone names that were not already identical in the source (verify 26), and tier C's `= 1` uniqueness guard excludes the two real shared names — ID `Caribou Range`, PA `Bucks` (verify 27). |
-| 29 | Marine events were **neither attributed nor quarantined**. The reasoning was sound — open water is in no county, so there is no failure to report — but the consequence was that **51,373 events were unaccounted for with no record saying why**, indistinguishable by inspection from rows that had silently gone missing. *Absence of a row is not evidence of a decision.* | **Major** | The books now close on a **three-term** identity — attributed 1,660,974 + quarantined 89,181 + out-of-scope 51,373 = loaded 1,801,528, **unaccounted 0** (verify 21) — with the third term **counted by predicate, not stored**. `StormEvent.IsMarine` is a `GENERATED ALWAYS ... STORED` column: `SourceCZType='M' OR (SourceCZType='Z' AND SourceZone IS NULL)`. Generated rather than loader-filled because the value is a function of the row, so it cannot drift or be forgotten by a future writer. A column rather than a documented predicate because the second clause is non-obvious and covers the **larger** group — 43,860 `'Z'` rows under marine pseudo-states (`GULF OF MEXICO`, `LAKE ERIE`) vs 7,513 explicit `'M'` — so getting it wrong silently puts open water in a county ranking. Verify 24 guards that no real state is ever swallowed by it. |
-| 29a | **Correction to #29's first implementation.** The gap was first closed with a `MARINE_NO_COUNTY` row in `etl.reject_rows`. Wrong instrument. `reject_rows` exists to preserve what would otherwise be **lost** — an unloaded row's payload, or a verdict not re-derivable from surviving data. Marine events loaded *completely*, and marine-ness is a one-line predicate over columns already on the row, so the 51,373 rows carried **zero** new information at a cost of **78 MB** of duplicated JSONB growing **~3,000 rows/year** for ever. It also made "correct by nature" the **largest** reason code, overstating the apparent failure rate ~3× and forcing every consumer to learn an exception. | **Major** | Retired in migration `007`. The rule now stated explicitly: **scope is a property of the fact → a column on the fact; failure is a verdict about a process → a row in the quarantine.** Verify test 23 asserts `MARINE_NO_COUNTY` never returns. Reclaimed 354 MB. |
-
-| 30 | The platform had **no dollar figure for what the federal government actually paid** — only NOAA's estimate of what was lost. Those are different quantities (total economic loss vs the federal share of eligible costs, with insured losses excluded because FEMA is payer of last resort), so the gap between them is itself the signal: *which counties absorb large physical damage without corresponding federal assistance*. | **Major** | Loaded two further OpenFEMA files into three tables. `FemaDisasterCost` (PK `DisasterNumber`, 3,975 rows) is a 1:1 extension of `FemaDisaster` carrying IHP/HA/ONA/PA/HMGP totals — kept separate, not merged, so "FEMA never published financials" stays expressible as a **missing row** rather than a table of NULLs. `FemaPaCountyObligation` (PK `(DisasterNumber, FIPS)`, 26,401 rows, $133.4B) gives **county-grain federal dollars with NO allocation model** — unlike the NOAA zone bridge, FEMA states the county on the project row, so these are reported not modelled. `FemaPaStateObligation` holds what has no county. Books close exactly: 847,001 project rows = 714,551 county + 131,815 state + 635 quarantined, **unaccounted 0**; dollars reconcile to **$0.00**. |
-| 31 | **A $142 BILLION silent mis-resolution, caught before it shipped.** 112,689 PA project rows carry `county = 'Statewide'` **and** a real, resolvable county code. The code is the **applicant's** address — for a state agency, the capital: WV→Kanawha, LA→East Baton Rouge, FL→Leon, NY→Albany, TX→Travis, PR→San Juan. Attributing on the code would have put **$142,071,185,309 — roughly half of all PA money ever obligated — onto about twenty capital counties**, and nothing would have errored: the codes resolve, the counties are real, every join succeeds. Kanawha County WV would have appeared to receive billions it never saw. | **Critical** | The same rule that caught Oklahoma, three orders of magnitude larger: **a code that resolves is necessary but not sufficient — the NAME must corroborate it.** `'Statewide'` is a scope declaration that **outranks** the county code, so those dollars route to `FemaPaStateObligation`. Verify **FC-4** recomputes the bucket straight from raw, independently of the loader, and asserts an exact match (117,228 rows / $142,071,185,309). Separately, 4,379 of 4,991 other code↔name disagreements proved to be pure formatting (`"Baltimore, City of"` vs `"Baltimore city"`) and are rescued by splitting at the comma; the remaining **612 are genuine FEMA errors** (`Frederick County` carrying Cambria County's code) and are quarantined. |
-| 32 | `FemaDisasterCost` first asserted money `>= 0` and failed instantly on disaster 3428 (COVID-19), whose PA total is **−$23,499,530.30**. | **Major** | The constraint was wrong, not the data. **Deobligation is real**: FEMA reverses money after audit or closeout, and 3,725 project rows carry a negative `totalObligated` (−$515M in all, largest single reversal −$372,687,108). Money columns are now unconstrained in sign; only **counts** are checked non-negative. Verify **FC-7** asserts the negatives survived, because a loader that clamped them to zero would break the dollar reconciliation and overstate federal spending. |
-| 33 | Three ways the cost data will mislead if presented without disclosure. | **Major** | (a) **52.9% of PA dollars are not county-attributable** ($150.1B state-scoped vs $133.4B county-scoped) — a per-county ranking is built on under half the money. (b) Obligations **accrue for years** — Katrina's row was still refreshing in 2026 — so `SourceRefresh` is a **disclosure column**, not metadata: every figure means *obligated as of*, never *final*. (c) The two files **disagree by $752,672,211** with the summary higher in 721 disasters and lower in 11, and this is **not staleness** (identical `lastRefresh`) — the project file simply does not break out every obligation, so county figures are a structural **undercount**. Use disaster totals for "what did it cost", county figures only for relative geographic distribution. |
-
-> **Superseded:** correction #13 (PR has no population; NOAA PR quarantined) is closed by #22–#24. Correction #4 above (statewide → `FIPS NULL` + `IsStatewide`) is replaced by #9; correction #5 (per-capita undefined before 2009) is replaced by #12; correction #10's disposition is refined by #16. **Correction #3** ("zone events excluded from county-level aggregates") is superseded by #20 and #28 — zone events are now *attributed* through `StormEventCounty`, not excluded. **Correction #29's first implementation** (`MARINE_NO_COUNTY` in `reject_rows`) is retired by #29a.
+> **Scope.** This document is the schema: the entity model, the normalization
+> argument, the relational definitions, and how each source field maps into them.
 >
-> **Validation scope note.** No single load exposed everything, and that is the point. #8–#18 came from 1996 alone; **#19 appeared only when all 31 years loaded** — a single year is not a representative sample of a 30-year federal dataset. **#28–#29 were not found by a failing test at all** but by reconciling attributed + quarantined against loaded and asking where the difference went; **#31 ($142B) was found by checking whether a code that resolved *should* have been trusted**, which no referential-integrity constraint can ask. The recurring lesson across #17, #24, #28 and #31 is one sentence: *a successful join is necessary but not sufficient.*
+> It describes **what the schema is and why it has that shape**. It does *not* narrate
+> the data defects that forced those shapes — that investigation log lives in
+> [`data_integration_challenges.md`](data_integration_challenges.md), which is where the
+> numbered corrections (#1–#33) referenced throughout this document are recorded.
 >
-> **Two corrections are self-reversals**, recorded rather than quietly edited away: #29a retires the `MARINE_NO_COUNTY` design introduced hours earlier by #29, and #32 removes a non-negativity constraint that #30 had asserted. Both were caught by the data refusing them.
+> Related: [`architecture.md`](architecture.md) for the system diagram,
+> [`api_design.md`](api_design.md) for the rules a query must respect.
 
 ---
 
@@ -242,6 +180,8 @@ classDiagram
     FemaDisaster "1" --> "0..*" FemaPaCountyObligation : obligates dollars to counties (1-to-Many)
     FemaDisaster "1" --> "0..*" FemaPaStateObligation : obligates dollars with no county (1-to-Many)
     County "1" --> "0..*" FemaPaCountyObligation : receives federal dollars (1-to-Many)
+    County "1" --> "0..*" CountyYearSummary : rolled up into (1-to-Many)
+    StormEventCounty ..> CountyYearSummary : aggregated into (derived)
 ```
 
 > `CountyFipsCrosswalk` is an ETL-support entity that maps every historical or variant FIPS code observed in NOAA/FEMA to the current canonical `County.FIPS`. `FemaAreaDesignation` holds the FEMA designations that have **no county** — statewide declarations and tribal/reservation areas — so that `FemaCountyDesignation.FIPS` can be `NOT NULL` and act as a true junction between `FemaDisaster` and `County`.
@@ -268,7 +208,7 @@ classDiagram
 | **FemaDisasterCost** | Represents the **money FEMA published for one disaster**, across every program (IHP/HA/ONA for households, PA for public infrastructure, HMGP for mitigation). Grain is one row per disaster; 3,975 of 5,214 disasters have one. We assume a missing row means *FEMA never published financials*, which is **not** the same as *FEMA obligated nothing* — so money columns are nullable and NULL is never coerced to 0. Coverage is uneven and must be disclosed: PA totals exist for 3,000 disasters (74.9%), IHP for only 615 (15.4%). `SourceRefresh` is a **disclosure column, not metadata**: obligations accrue for years, so every figure means *obligated as of that date*, never *final cost*. Money may be **negative** — deobligation after audit is real (disaster 3428, COVID-19, nets −$23,499,530.30). | A separate entity, not columns on `FemaDisaster`, because it has different coverage (3,975 vs 5,214), a different source file, and its own refresh cycle. Merging would put NULLs on 1,239 disasters and destroy the ability to express "not published" as an absent row. |
 | **FemaPaCountyObligation** | Represents the **federal Public Assistance dollars obligated for one disaster in one county**, aggregated from 847,001 individual project worksheets. Grain is one row per (disaster, county); `FIPS` is `NOT NULL`. We assume FEMA's stated county is authoritative **only when its stated county NAME corroborates the code** — see correction #31. **No allocation model is involved**: unlike `StormEventCounty`, where a zone spans N counties and a weight must be invented, FEMA reports the county directly, so these are *reported* dollars, not modelled ones. Project-level detail (damage category, applicant, worksheet) is preserved in the raw landing table, not discarded. | A junction entity resolving the many-to-many between `FemaDisaster` and `County` for *money*, distinct from `FemaCountyDesignation`, which resolves the same pair for *eligibility*. It carries its own measures, so it cannot collapse into either parent — and it must not collapse into `FemaCountyDesignation`, whose rows exist for counties that received no dollars at all. |
 | **FemaPaStateObligation** | Represents PA dollars that have **no county** — either FEMA explicitly scoped them `Statewide` (117,228 project rows, $142.1B) or supplied no county code (14,587 rows, $8.1B). `ObligationScope` names which, because the two carry different confidence: the first is a scope *declaration*, the second is *missing data*. `StateFIPS` is the raw 2-digit code with **no FK to `State`**, matching `FemaAreaDesignation`, because FEMA carries MH/FM/PW. | Must be separate: these rows have no county and cannot join `County`. More importantly, **52.9% of all PA money lands here**, so it is not an edge case — it is the majority of the dollars, and any county-grain ranking is built on the minority. |
-| **AiQueryLog** | Represents one natural-language question to the AI Disaster Analyst, with generated SQL, execution status (`ok` / `blocked` / `error`), and latency. We assume anonymous usage (no user accounts in MVP). | Must be an entity because each query is an independent application fact with its own lifecycle and identity, required for observability, guardrail auditing, and NL→SQL evaluation. |
+| **CountyYearSummary** | The **serving layer**: NOAA measures pre-aggregated to one row per (county, year, category) — 389,536 rows. Derived and rebuildable; nothing here is a source of truth. It exists because `/rankings` and `/trends` would otherwise join 1.8M bridge rows on every request, and because the five rules of `api_design.md` §1 (read the bridge, weight by allocation, exclude marine, keep measures exact, leave population nullable) are applied **once here** instead of being re-remembered by every query. Carries **two** event counts — `EventCount` (whole events touching the county; correct for "how often is this county hit", sums HIGHER than the national total) and `EventCountWeighted` (sums to the true national total). Measures are unconstrained `NUMERIC`, because 1/N allocation makes them fractional and rounding to cents broke exact conservation by $0.32 across $390.7B. | A table rather than a view: it is rebuilt by the ETL and read thousands of times between rebuilds, which is the definition of a materialised aggregate. It is **not** part of the normalized core — it is a deliberate, documented denormalization for read performance, the same category as the summary tables noted under *Derived data* above. |
 
 > **Derived data note.** Analytical aggregates (county-year damage totals, per-capita metrics, rankings) are intentionally **excluded** from the conceptual model, mirroring the removal of derived attributes for 3NF: they are computable from `StormEvent`, `FemaCountyDesignation`, and `CountyDemographic`. In implementation they are materialized as summary tables rebuilt by the ETL job — a deliberate, documented denormalization for read performance, not part of the normalized core.
 
@@ -293,7 +233,6 @@ classDiagram
 | FemaDisaster obligates FemaPaStateObligation | 1 to many (0..*) | A disaster obligates zero or more state-scoped amounts. Every PA dollar is in exactly one of the two obligation relations or quarantined; the three-way split reconciles to the cent. |
 | County receives FemaPaCountyObligation | 1 to many (0..*) | A county may receive obligations under many disasters; each references exactly one county. |
 | FemaDisaster funds County | many to many | Implemented through `FemaPaCountyObligation`. **Distinct from `FemaDisaster affects County`**: designation is eligibility, obligation is money. A county can be designated and receive nothing. |
-| AiQueryLog | — | Standalone application entity; no relationships in the MVP (anonymous querying). |
 
 ## Normalization
 
@@ -480,13 +419,32 @@ DisasterNumber, StateFIPS, ObligationScope → ProjectCount, ProjectAmountUSD,
 
 > **This relation is where the design earns its keep.** 52.9% of all Public Assistance dollars land here — $150.1B against $133.4B county-scoped. It exists because 112,689 project rows carry `county = 'Statewide'` **and** a real, resolvable county code that is the applicant state agency's address, i.e. the state capital. Routing on the code would have moved $142,071,185,309 onto roughly twenty capital counties with no error raised anywhere. See correction #31.
 
-### AiQueryLog
+### CountyYearSummary
 
 ```text
-QueryID → QuestionText, GeneratedSQL, Status, LatencyMs, CreatedAt
+FIPS, EventYear, EventCategory → EventCount, EventCountWeighted,
+                                 PropertyDamageUSD, CropDamageUSD,
+                                 DeathsDirect, DeathsIndirect,
+                                 InjuriesDirect, InjuriesIndirect,
+                                 Population, PopulationBasis
 ```
 
-All attributes are facts about a single query and depend only on the key. In 3NF.
+Every measure depends on the whole key — a damage total is meaningless without all three of
+county, year and category. In 3NF *as a relation*.
+
+> **But it is a derived aggregate, and 3NF is the wrong lens.** Every value here is
+> computable from `StormEventCounty` ⋈ `StormEvent` ⋈ `EventType`, so by the standard
+> applied to the rest of this schema it should not exist at all. It exists because the
+> alternative is re-deriving it on every request over 1.8M bridge rows, and because
+> centralising the five correctness rules in one rebuild is far safer than trusting each
+> consumer to apply them. That trade is recorded rather than hidden.
+>
+> **`Population` is stored; per-capita is not.** The ratio lives in the
+> `CountyYearMetrics` view, so a Census revision cannot invalidate a stored ratio and
+> per-capita can be `NULL` — which it must be for the island areas, for counties outside
+> their own lifespan, and wherever `PopulationBasis` cannot be established.
+> `PopulationBasis` (`'vintage'` | `'carried-forward'`) is the provenance flag, following
+> the same pattern as `StormEvent.FipsSource` and `StormEventCounty.ZoneResolution`.
 
 ## Relational Schema
 
@@ -727,14 +685,46 @@ FemaPaStateObligation(
     PRIMARY KEY (DisasterNumber, StateFIPS, ObligationScope)
 )
 
-AiQueryLog(
-    QueryID: INT [PK],
-    QuestionText: TEXT,
-    GeneratedSQL: TEXT,
-    Status: VARCHAR(10),                           -- 'ok' | 'blocked' | 'error'
-    LatencyMs: INT,
-    CreatedAt: DATETIME
+-- THE SERVING LAYER. Derived, rebuilt by the ETL, read by every analytic
+-- endpoint. 389,536 rows. Applies api_design.md §1's five rules once, so
+-- no consumer can violate them by omission.
+CountyYearSummary(
+    FIPS: CHAR(5)              NOT NULL [FK to County.FIPS],
+    EventYear: SMALLINT        NOT NULL,
+    EventCategory: VARCHAR(30) NOT NULL,
+    -- TWO counts, because "how often is this county hit" and "how many
+    -- events nationally" are different questions. EventCount sums HIGHER
+    -- than the national total; EventCountWeighted sums to it exactly.
+    EventCount: INT            NOT NULL,
+    EventCountWeighted: NUMERIC NOT NULL,
+    -- Unconstrained NUMERIC, not NUMERIC(20,2): 1/N allocation makes these
+    -- fractional, and rounding each row to cents lost $0.32 across $390.7B,
+    -- which destroyed the exact-conservation test.
+    PropertyDamageUSD: NUMERIC NOT NULL,
+    CropDamageUSD: NUMERIC     NOT NULL,
+    DeathsDirect: NUMERIC      NOT NULL,
+    DeathsIndirect: NUMERIC    NOT NULL,
+    InjuriesDirect: NUMERIC    NOT NULL,
+    InjuriesIndirect: NUMERIC  NOT NULL,
+    -- Population is STORED; per-capita is COMPUTED by CountyYearMetrics.
+    -- NULL where undefined -- never 0.
+    Population: INT,
+    PopulationBasis: VARCHAR(16),   -- 'vintage' | 'carried-forward'
+    PRIMARY KEY (FIPS, EventYear, EventCategory),
+    CHECK ((Population IS NULL     AND PopulationBasis IS NULL)
+        OR (Population IS NOT NULL AND PopulationBasis IS NOT NULL))
 )
+
+-- A VIEW, not a table: pure arithmetic on one row, so materialising it
+-- would add a second thing to keep in sync for no gain.
+CountyYearMetrics = VIEW OVER CountyYearSummary(
+    ... all columns, plus
+    DamagePerCapita   = PropertyDamageUSD / NULLIF(Population, 0),
+    EventsPer100k     = EventCount * 100000.0 / NULLIF(Population, 0),
+    DeathsPer100k     = (DeathsDirect+DeathsIndirect) * 100000.0 / NULLIF(Population, 0),
+    PerCapitaIsExact  = (PopulationBasis = 'vintage')
+)
+
 ```
 
 ---

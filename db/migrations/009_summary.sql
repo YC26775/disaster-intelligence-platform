@@ -4,7 +4,7 @@
 -- ---------------------------------------------------------------------
 -- WHY THIS TABLE EXISTS AT ALL
 -- ---------------------------------------------------------------------
--- This is the project's cache tier, in table form. docs/ROADMAP.md drops
+-- This is the project's cache tier, in table form. The design drops
 -- Redis/ElastiCache deliberately: ElastiCache needs a VPC, a VPC forces
 -- the Lambdas into it, and that forces a NAT Gateway (~$32/mo) just so
 -- they can reach the internet again. Precomputing the aggregates gets the
@@ -87,7 +87,7 @@ CREATE TABLE IF NOT EXISTS county_year_summary (
     -- -----------------------------------------------------------------
     -- POPULATION IS STORED; PER-CAPITA IS NOT.
     --
-    -- ROADMAP.md specified damage_per_capita and events_per_100k as
+    -- The original plan specified damage_per_capita and events_per_100k as
     -- stored columns. Storing the DENOMINATOR instead is strictly better:
     --   * a Census vintage revision silently invalidates a stored ratio,
     --     but never invalidates a stored population;

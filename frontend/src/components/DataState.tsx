@@ -1,7 +1,7 @@
 /**
  * The loading / error / empty wrapper.
  *
- * ROADMAP EPIC 5 AC: "no view renders a blank screen on slow network or
+ * Requirement: "no view renders a blank screen on slow network or
  * empty result." Every page routes its query through this component so
  * that rule is structural rather than something each page remembers.
  */

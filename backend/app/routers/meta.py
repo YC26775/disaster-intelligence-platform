@@ -73,7 +73,7 @@ def states() -> dict:
 def counties(state: str | None = None, include_historical: bool = False) -> dict:
     """Counties, optionally scoped to one state -- the state->county cascade.
 
-    Added for the Event Explorer filter panel (ROADMAP EPIC 5), which
+    Added for the Event Explorer filter panel, which
     needs the county list for a chosen state.
 
     include_historical defaults to FALSE because these feed a *filter UI*
@@ -102,7 +102,7 @@ def incident_types() -> dict:
     taxonomies are lossy in both directions -- FEMA 'Biological' (COVID,
     6,465 county designations) has no NOAA equivalent, and NOAA Hail and
     Thunderstorm are almost never declared on their own -- so a bridge
-    would invite comparisons the data cannot support. See ROADMAP.
+    would invite comparisons the data cannot support.
     """
     rows = db.fetch_all(
         """SELECT fd.incidenttype AS incident_type,

@@ -13,7 +13,7 @@
 --
 --   etl     Operational plumbing: quarantine, load watermarks, batch
 --           history. Derived and rebuildable, but never analytical -- no
---           API endpoint or AI query should ever read from it.
+--           API endpoint should ever read from it.
 --
 --   public  Dimensions, curated facts, views, rollups. All derived. Any
 --           table here can be dropped and rebuilt.

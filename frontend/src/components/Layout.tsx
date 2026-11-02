@@ -7,7 +7,6 @@ const NAV = [
   { to: "/trends",   label: "Trends" },
   { to: "/explorer", label: "Event Explorer" },
   { to: "/compare",  label: "Compare" },
-  { to: "/analyst",  label: "AI Analyst" },
 ];
 
 export function Layout() {

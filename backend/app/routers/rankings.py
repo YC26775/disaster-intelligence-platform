@@ -7,7 +7,7 @@ measures, nullable population), so they cannot be violated by omission.
 FEMA metrics read femacountydesignation / femapacountyobligation
 directly. No rollup: ranking all 3,235 counties by declaration count
 measures ~17 ms, so a summary table would optimise something already
-free (see ROADMAP on why county_fema_summary is deliberately not built).
+free -- a county_fema_summary table is deliberately not built.
 
 WHY `source` IS A SEPARATE PARAMETER AND NOT JUST MORE METRICS
 -------------------------------------------------------------

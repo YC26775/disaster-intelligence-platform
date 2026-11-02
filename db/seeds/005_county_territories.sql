@@ -32,7 +32,7 @@
 --   MH / FM / PW (Marshall Islands, Micronesia, Palau) -- sovereign
 --     nations under Compacts of Free Association, not U.S. geography.
 --     No Census county or population exists for them and none ever will.
---     Out of scope by design; see docs/Data_integration_challenges.md.
+--     Out of scope by design; see docs/data_integration_challenges.md.
 -- =====================================================================
 
 INSERT INTO county (fips, countyname, statecode, centroidlat, centroidlon, ishistorical) VALUES

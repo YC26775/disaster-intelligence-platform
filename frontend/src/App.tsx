@@ -6,7 +6,6 @@ import { Trends } from "./pages/Trends";
 import { Explorer } from "./pages/Explorer";
 import { Compare } from "./pages/Compare";
 import { CountyDetail } from "./pages/CountyDetail";
-import { Analyst } from "./pages/Analyst";
 
 export default function App() {
   return (
@@ -18,7 +17,6 @@ export default function App() {
         <Route path="/explorer" element={<Explorer />} />
         <Route path="/compare" element={<Compare />} />
         <Route path="/counties/:fips" element={<CountyDetail />} />
-        <Route path="/analyst" element={<Analyst />} />
         <Route path="*" element={
           <div className="py-16 text-center text-sm text-slate-500">Page not found.</div>
         } />

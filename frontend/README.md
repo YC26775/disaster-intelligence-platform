@@ -88,9 +88,8 @@ frontend/
         │                       keyset/offset paging, event detail modal
         ├── Compare.tsx         2-5 counties or categories, one chart per
         │                       measure, per-capita comparability warning
-        ├── CountyDetail.tsx    profile: storms and FEMA, never summed;
-        │                       switchable damage/events/deaths/injuries
-        └── Analyst.tsx         Phase 5 stub, honestly labelled
+        └── CountyDetail.tsx    profile: storms and FEMA, never summed;
+                                switchable damage/events/deaths/injuries
 ```
 
 ## Pages
@@ -103,7 +102,6 @@ frontend/
 | `/explorer` | state→county cascade, thresholds, sortable table, keyset paging, event modal |
 | `/compare` | two counties or two categories side by side |
 | `/counties/:fips` | county profile — storms and FEMA, reported separately |
-| `/analyst` | Phase 5 stub, labelled as not built |
 
 ## The part that isn't generic
 
@@ -134,12 +132,24 @@ contract:
 
 ## Data sources by page
 
-Every damage figure outside the county profile is **NOAA**. FEMA appears only in
-`/counties/:fips`. Full table and the reasoning in
-[`../docs/data_sources_by_view.md`](../docs/data_sources_by_view.md).
+| page | NOAA | FEMA |
+| :-- | :-- | :-- |
+| Rankings | ✅ NOAA source | ✅ FEMA source (toggle) |
+| Trends, Explorer, Compare | ✅ | — |
+| County profile | ✅ storm history | ✅ federal response |
 
-## How a request actually travels
+Every damage figure outside the county profile is **NOAA**. The two are never summed —
+see [`../docs/api_design.md`](../docs/api_design.md) §5.
 
-Browser → `Explorer.tsx` → `hooks.ts` → `client.ts` → Vite proxy → FastAPI router →
-Postgres, with the tables each page touches, is walked through end-to-end in
-[`../docs/request_flow.md`](../docs/request_flow.md).
+## How a request travels
+
+```
+Explorer.tsx  →  api/hooks.ts  →  api/client.ts  →  /api/*
+                                                      │  Vite proxy (vite.config.ts)
+                                                      ▼
+                                   FastAPI router  →  Postgres
+```
+
+Filters live in the URL (`lib/useUrlState.ts`), so the hook's query key changes, TanStack
+Query refetches, and the view is a shareable link. Which tables each endpoint reads is
+documented per-router in `backend/app/routers/*.py`.

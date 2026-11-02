@@ -121,12 +121,12 @@ Naming: `<dataset>_<NN>_<step>.sql`.
 | Schema | Contents | Rule |
 | :-- | :-- | :-- |
 | `raw` | `raw.fema_declarations`, `raw.storm_events` | Immutable mirror of the source file. Never edited, never fixed in place. Stands in for the S3 raw lake. |
-| `etl` | `etl.reject_rows`, later watermarks/batch history | Operational plumbing. Derived and rebuildable, but never analytical — no API or AI query reads from it. |
+| `etl` | `etl.reject_rows`, later watermarks/batch history | Operational plumbing. Derived and rebuildable, but never analytical — no API query reads from it. |
 | `public` | dimensions, curated facts, rollups, views | All derived. Any table here can be dropped and rebuilt from `raw` + this directory. |
 
-The split makes the AI analyst's security boundary **structural**: its read-only role is
-granted on a curated view layer in `public` only, so it can never reach raw payloads or ETL
-internals — and that stays true as new tables are added, without maintaining a denylist.
+The split makes the API's security boundary **structural**: its read-only role is granted on
+`public` only, so it can never reach raw payloads or ETL internals — and that stays true as
+new tables are added, without maintaining a denylist.
 
 **Census uses no `raw` table.** Its four small files load into `staging_*` tables that are
 created and dropped inside a single run; the dimension tables *are* the durable artifact.
