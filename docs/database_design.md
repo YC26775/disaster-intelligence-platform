@@ -236,7 +236,11 @@ classDiagram
 
 ## Normalization
 
-The database is normalized to Third Normal Form (3NF): every non-key attribute depends on the key, the whole key, and nothing but the key. The two raw government sources are heavily denormalized flat files, so most of the design work is decomposition:
+**Twelve of the seventeen relations are in Boyce-Codd Normal Form** — every determinant is a superkey, which is strictly stronger than the 3NF this section originally claimed. Four carry a **documented partial or transitive dependency**, and one is a **derived aggregate** to which normal forms do not usefully apply. Each departure is named below with its measured redundancy and the reason it is kept; none is an oversight, and none affects correctness.
+
+> **Why 3NF was the stated target, and why BCNF is the honest answer.** 3NF is the usual target because a lossless, *dependency-preserving* 3NF decomposition always exists, while a dependency-preserving BCNF decomposition sometimes does not — the classic case being overlapping candidate keys, as in `R(A,B,C)` with `AB → C` and `C → B`. That trade never arises in this schema: no relation here is in 3NF but not BCNF. Where a relation falls short it falls short of 3NF *or even 2NF*, for reasons of deliberate denormalization rather than dependency preservation. Claiming 3NF therefore both over-claimed (for four relations) and under-claimed (for the other twelve).
+
+The two raw government sources are heavily denormalized flat files, so most of the design work is decomposition:
 
 * The **NOAA details CSV** repeats state names on every row and repeats the episode narrative on every event of an episode. We extract `State`, `EventType`, and `StormEpisode` to remove these transitive dependencies.
 * The **OpenFEMA declarations CSV** repeats disaster-level facts on every designated-county row. We decompose into `FemaDisaster` and `FemaCountyDesignation`.
@@ -248,10 +252,13 @@ The database is normalized to Third Normal Form (3NF): every non-key attribute d
 ### State
 
 ```text
-StateCode → StateName, CensusRegion
+StateCode → StateFIPS, StateName, CensusRegion, CensusDivision
+CensusDivision → CensusRegion                     -- transitive, 3NF violation
 ```
 
-`StateName` and `CensusRegion` depend only on the two-letter code. State is in 3NF.
+`StateFIPS` and `StateName` are also unique, so there are three candidate keys. But `CensusDivision` determines `CensusRegion` and is **not** a candidate key, so `StateCode → CensusDivision → CensusRegion` is a **transitive dependency** and the relation is in 2NF, not 3NF. Measured: all 9 Census divisions map to exactly one region, with 4–9 states each; zero counterexamples.
+
+> **Why it is kept, deliberately.** The textbook fix is a `CensusDivision(Division → Region)` parent, which would store 9 rows to remove a value repeated across 50 states. The relation is a 56-row static dimension, loaded once from a fixed federal classification that has not changed since 1950 and is not expected to; there are no independent writers and the loader replaces the table wholesale, so the update anomaly 3NF protects against cannot arise. The cost of the join on every regional query is not repaid by any risk it removes. This is a conscious denormalization of a static lookup, not an oversight — but it *is* a 3NF violation and is recorded as one rather than asserted away.
 
 ### County
 
@@ -259,7 +266,7 @@ StateCode → StateName, CensusRegion
 FIPS → CountyName, StateCode
 ```
 
-The canonical 5-digit FIPS uniquely identifies each county. No non-key attribute depends on another non-key attribute. County is in 3NF.
+The canonical 5-digit FIPS uniquely identifies each county. `(CountyName, StateCode)` is also unique and so is a second candidate key; no non-key attribute determines any other. Every determinant is a superkey. **In BCNF.**
 
 ### CountyFipsCrosswalk
 
@@ -267,7 +274,7 @@ The canonical 5-digit FIPS uniquely identifies each county. No non-key attribute
 RawFIPS → CanonicalFIPS, Note
 ```
 
-Each raw/variant code maps to exactly one canonical FIPS. `CanonicalFIPS` and `Note` depend only on `RawFIPS`. In 3NF.
+Each raw/variant code maps to exactly one canonical FIPS. `CanonicalFIPS` and `Note` depend only on `RawFIPS`, which is the sole determinant and the key. **In BCNF.**
 
 ### CountyDemographic
 
@@ -275,7 +282,7 @@ Each raw/variant code maps to exactly one canonical FIPS. `CanonicalFIPS` and `N
 FIPS, VintageYear, Source → Population
 ```
 
-`Population` depends on the full composite key: the same county has different populations across vintages, and a vintage/source pair alone does not determine population without the county. No partial or transitive dependencies. In 3NF.
+`Population` depends on the full composite key: the same county has different populations across vintages, and a vintage/source pair alone does not determine population without the county — measured, 34 `(VintageYear, Source)` pairs carry more than one population, so the partial dependency is refuted by data, not assumed away. No partial or transitive dependencies; the key is the only determinant. **In BCNF.**
 
 ### EventType
 
@@ -284,7 +291,7 @@ EventTypeID → NoaaLabel, NormalizedCategory
 NoaaLabel → NormalizedCategory
 ```
 
-`NoaaLabel` is unique and therefore a candidate key, so `NoaaLabel → NormalizedCategory` does not violate 3NF. In 3NF.
+`NoaaLabel` is `UNIQUE` and therefore a second candidate key. Both determinants are superkeys, so `NoaaLabel → NormalizedCategory` violates nothing. **In BCNF.**
 
 ### StormEpisode
 
@@ -292,7 +299,7 @@ NoaaLabel → NormalizedCategory
 EpisodeID → EpisodeNarrative
 ```
 
-Moving the narrative here eliminates the transitive dependency `EventID → EpisodeID → EpisodeNarrative`. In 3NF.
+Moving the narrative here eliminates the transitive dependency `EventID → EpisodeID → EpisodeNarrative`. `EpisodeID` is the only determinant. **In BCNF.**
 
 ### StormEvent
 
@@ -306,9 +313,9 @@ EventID → EpisodeID, FIPS, EventTypeID, BeginDateTime, EndDateTime,
 IsMarine = f(SourceCZType, SourceZone)          -- GENERATED, not stored input
 ```
 
-`EventID` is NOAA's globally unique event identifier. State facts (→ `State` via `County`), event-type label/category (→ `EventType`), and episode narrative (→ `StormEpisode`) are removed; derivable columns (`YEAR`, `MONTH_NAME`, `STATE_FIPS`) are dropped. `FIPS` is nullable (NULL for zone and marine events) and `PropertyDamageUSD`/`CropDamageUSD` are nullable (NULL for unrecorded damage). Every remaining non-key attribute depends only on `EventID`. In 3NF.
+`EventID` is NOAA's globally unique event identifier. State facts (→ `State` via `County`), event-type label/category (→ `EventType`), and episode narrative (→ `StormEpisode`) are removed; derivable columns (`YEAR`, `MONTH_NAME`, `STATE_FIPS`) are dropped. `FIPS` is nullable (NULL for zone and marine events) and `PropertyDamageUSD`/`CropDamageUSD` are nullable (NULL for unrecorded damage). Every remaining non-key attribute depends only on `EventID`, and no non-key attribute determines another — the two plausible candidates were tested and refuted (`SourceZone → CzTimezone`, 187 counterexamples; `EpisodeID → FIPS`, 83,766). **In BCNF.**
 
-> **`IsMarine` is a computed column and 3NF is not violated.** It is a strict function of two attributes of the same row and is declared `GENERATED ALWAYS ... STORED`, so the database derives it — no writer can set it, and it cannot disagree with its inputs. It exists because the predicate is non-obvious and safety-critical: `SourceCZType='M'` alone misses 43,860 `'Z'` rows filed under marine pseudo-states (`GULF OF MEXICO`, `LAKE ERIE`), which are the **larger** group by nearly 6:1. Leaving it to each caller means the Gulf of Mexico eventually appears in a county ranking. See correction #29.
+> **`IsMarine` is a computed column and no normal form is violated.** It is a strict function of two attributes of the same row and is declared `GENERATED ALWAYS ... STORED`, so the database derives it — no writer can set it, and it cannot disagree with its inputs. It exists because the predicate is non-obvious and safety-critical: `SourceCZType='M'` alone misses 43,860 `'Z'` rows filed under marine pseudo-states (`GULF OF MEXICO`, `LAKE ERIE`), which are the **larger** group by nearly 6:1. Leaving it to each caller means the Gulf of Mexico eventually appears in a county ranking. See correction #29.
 >
 > Marine events are **out of scope**, not rejected: they are complete, correct rows that simply cannot have a county, and they still count toward national damage and casualty totals. Recording them in `reject_rows` instead — the first attempt — cost 78 MB of duplicated payload conveying nothing derivable and made "correct by nature" the largest entry in the quarantine (correction #29a).
 
@@ -318,7 +325,7 @@ IsMarine = f(SourceCZType, SourceZone)          -- GENERATED, not stored input
 NoaaStateFIPS → StateFIPS, Note
 ```
 
-Keyed on the code as NOAA writes it; `StateFIPS` is the canonical Census code and `Note` documents the single mapping. Both depend only on the key. In 3NF.
+Keyed on the code as NOAA writes it; `StateFIPS` is the canonical Census code and `Note` documents the single mapping. Both depend only on the key, which is the sole determinant. **In BCNF.**
 
 > Exceptions-only, exactly like `CountyFipsCrosswalk`: the table holds **4 rows**, not 57, because the resolver defaults to the identity mapping (`COALESCE(x.StateFIPS, raw_code)`). A full state-to-state table would have to be kept in sync with `State` forever and would hide the four rows that actually matter. A `CHECK (NoaaStateFIPS <> StateFIPS)` enforces that no identity row can be inserted, so the table cannot silently grow into the thing it was designed not to be.
 
@@ -336,9 +343,16 @@ The key is all three components because a zone is a many-to-many between the NWS
 
 ```text
 EventID, FIPS → Allocation, AllocationMethod, ZoneResolution
+EventID → Allocation, AllocationMethod, ZoneResolution   -- partial, 2NF violation
 ```
 
-The bridge that resolves the many-to-many between `StormEvent` and `County`. All three non-key attributes describe the **specific event–county attribution** and depend on the whole key: `Allocation` is 1.0 for a county-coded event and 1/N for a zone event, so neither the event alone nor the county alone determines it. In 3NF.
+The bridge that resolves the many-to-many between `StormEvent` and `County`. **All three non-key attributes are determined by `EventID` alone** — a proper subset of the key — so all three are **partial dependencies** and the relation is in 1NF, not 2NF.
+
+> **An earlier version of this document claimed the opposite**, arguing that "`Allocation` is 1.0 for a county-coded event and 1/N for a zone event, so neither the event alone nor the county alone determines it." That reasoning refutes itself: `N` is the count of counties the *event's* zone overlaps, so `1/N` is a function of the event alone. Every row for a given event carries the same allocation, the same method and the same resolution tier. Measured across all **1,660,974** attributed events: **zero** events carry more than one distinct value of any of the three.
+
+> **Why it is kept, deliberately.** The 2NF-correct form moves all three attributes onto `StormEvent`, leaving a pure `(EventID, FIPS)` bridge. The redundancy that remains is small and bounded — 1,791,657 bridge rows against 1,660,974 events, **1.08 rows per event**, because 89% of zones overlap exactly one county — so the duplication costs roughly 131,000 repeated triples, not millions. Against that, keeping the provenance beside the attribution it describes means a consumer reading the bridge never has to join back to `StormEvent` to learn how much confidence a row deserves, which is precisely the filter correction #28 exists to enable (`ZoneResolution <> 'renumbered'`). The loader writes every row of an event in a single `INSERT ... SELECT`, so the copies cannot diverge.
+>
+> **This is the weakest of the four documented departures.** Unlike `State` and `ZoneCountyCrosswalk`, which are small static support relations, this is the largest relation in the schema and the redundancy grows with the data. If the allocation model is ever changed from equal weighting to area- or population-weighting, `Allocation` becomes genuinely `(EventID, FIPS)`-dependent and the violation disappears on its own — which is the likeliest future and a reason not to restructure now.
 
 > **Why a bridge and not a fan-out of `StormEvent`.** `EventID` is `StormEvent`'s primary key, so N rows cannot share it — and copying the damage to N counties would make the national total N times too large. Putting the multiplicity in a relationship table keeps `StormEvent` one row per event with its measures stored exactly once, and makes the allocation an explicit, swappable number rather than an accident of row duplication.
 >
@@ -352,7 +366,7 @@ DisasterNumber → DeclarationType, IncidentType, DeclarationTitle,
                  IncidentBeginDate, IncidentEndDate
 ```
 
-Extracting these disaster-level facts (which would be partial dependencies under the raw composite key) into a relation keyed by `DisasterNumber` stores each disaster once. In 3NF.
+Extracting these disaster-level facts (which would be partial dependencies under the raw composite key) into a relation keyed by `DisasterNumber` stores each disaster once. `DisasterNumber` is the only determinant. **In BCNF.**
 
 ### FemaCountyDesignation
 
@@ -361,7 +375,7 @@ DisasterNumber, FIPS → IhProgramDeclared, IaProgramDeclared,
                        PaProgramDeclared, HmProgramDeclared
 ```
 
-The composite key `(DisasterNumber, FIPS)` is the primary key — **no surrogate**. The program flags describe the specific disaster–county pair and depend on the whole key: neither the disaster alone nor the county alone determines them. In 3NF.
+The composite key `(DisasterNumber, FIPS)` is the primary key — **no surrogate**. The program flags describe the specific disaster–county pair and depend on the whole key: neither the disaster alone nor the county alone determines them. Measured, not assumed — 771 disasters carry more than one distinct flag combination across their counties, refuting `DisasterNumber → flags`. **In BCNF.**
 
 > **Why no surrogate `DesignationID`.** A surrogate would guarantee only *row* uniqueness, leaving *semantic* uniqueness unenforced — a dedup bug could store Aroostook County twice under disaster 4522 and silently inflate every "counties designated" count. Making the natural key the PK is how the stated grain ("one row per disaster per county") becomes a constraint the database enforces rather than a sentence in a document. It also gives the loader a conflict target for idempotent upsert (`ON CONFLICT (DisasterNumber, FIPS) DO UPDATE`).
 >
@@ -375,7 +389,20 @@ DisasterNumber, StateFIPS, PlaceCode → AreaKind, DesignatedArea,
                                        PaProgramDeclared, HmProgramDeclared
 ```
 
-`PlaceCode` is unique only within a state, so `StateFIPS` is part of the key rather than redundant. All three components are `NOT NULL` in the source, so the key contains no NULLs. Verified: zero violations across all 70,088 raw rows. In 3NF.
+`PlaceCode` is unique only within a state, so `StateFIPS` is part of the key rather than redundant. All three components are `NOT NULL` in the source, so the key contains no NULLs — verified, zero violations across all 70,088 raw rows.
+
+But two non-key attributes depend on proper subsets of that key, so the relation is in 1NF, not 2NF:
+
+```text
+PlaceCode → AreaKind                        -- partial, 2NF violation
+StateFIPS, PlaceCode → DesignatedArea       -- partial, 2NF violation
+```
+
+`AreaKind` is a pure function of `PlaceCode`: the loader computes it as `CASE WHEN place_code = '0' THEN 'statewide' ELSE 'sub_state' END`. Measured: zero counterexamples across 365 distinct place codes. `DesignatedArea` is a property of the place, not of the disaster that designated it — measured zero counterexamples across 423 distinct `(StateFIPS, PlaceCode)` pairs, with one area name repeating **up to 103 times** ("Navajo Nation", designated under 103 disasters).
+
+> **Why it is kept, deliberately — and what should change.** The relation holds 1,598 rows describing 423 distinct areas, so the duplicated free text is on the order of a few hundred repeated strings in a table that is rebuilt wholesale from one file. The 2NF-correct form is a `DesignatedPlace(StateFIPS, PlaceCode → DesignatedArea)` parent plus a designation child carrying only the program flags.
+>
+> `AreaKind` is the weaker case of the two and is worth changing independently: being a strict function of one key attribute, it is the same situation as `StormEvent.IsMarine` and should follow the same pattern — a `GENERATED ALWAYS ... STORED` column or a view expression rather than a loader-filled value. As it stands a future writer can set `AreaKind` to disagree with `PlaceCode` and nothing would object, which is exactly the failure mode correction #29 chose generation to prevent.
 
 ### FemaDisasterCost
 
@@ -385,7 +412,7 @@ DisasterNumber → IaApprovedCount, IhpApprovedUSD, HaApprovedUSD, OnaApprovedUS
                  PaLoadDate, IaLoadDate, SourceRefresh
 ```
 
-Every attribute is a fact about one disaster's published financials and depends only on `DisasterNumber`. In 3NF.
+Every attribute is a fact about one disaster's published financials and depends only on `DisasterNumber`, the sole determinant. **In BCNF.**
 
 > **Is this a 1:1 split that should have been merged into `FemaDisaster`?** No, and the reason is semantic rather than structural. The two relations have different **coverage** (3,975 vs 5,214), different **sources**, and different **refresh cycles**. Merging would put NULLs on 1,239 disasters and — the decisive point — would make *"FEMA never published financials"* indistinguishable from *"FEMA obligated nothing"*, because both would read as NULL columns on a row that exists. Keeping them apart lets **absence of a row** carry the first meaning unambiguously.
 >
@@ -399,7 +426,7 @@ DisasterNumber, FIPS → ProjectCount, ProjectAmountUSD, FederalShareUSD,
                        FirstObligationDate, LastObligationDate
 ```
 
-The composite natural key is the primary key, no surrogate — the same argument as `FemaCountyDesignation`. Each measure describes the specific disaster–county pair and depends on the whole key. In 3NF.
+The composite natural key is the primary key, no surrogate — the same argument as `FemaCountyDesignation`. Each measure describes the specific disaster–county pair and depends on the whole key; measured, 1,518 disasters carry more than one distinct `TotalObligatedUSD` across their counties, refuting `DisasterNumber → measures`. **In BCNF.**
 
 > **This is an aggregate, and that is a deliberate grain choice.** The source publishes 847,001 rows at *project worksheet* grain, keyed by `gmProjectId`, carrying damage category, applicant and project status. That detail is preserved in `raw.fema_pa_projects` and is not discarded; the curated relation serves the county grain the platform actually queries at. Storing project grain in the analytical layer would multiply row count 32× to answer no question the platform asks, and would push the aggregation into every consumer.
 >
@@ -415,7 +442,7 @@ DisasterNumber, StateFIPS, ObligationScope → ProjectCount, ProjectAmountUSD,
                                              MitigationUSD
 ```
 
-`ObligationScope` (`'statewide'` | `'nocounty'`) is part of the key, not an attribute of `(DisasterNumber, StateFIPS)`: the same disaster in the same state can have both an explicit statewide amount and a separate amount whose county code was simply missing, and the two must stay distinguishable because they carry different confidence. With it in the key, every non-key attribute depends on the whole key. In 3NF.
+`ObligationScope` (`'statewide'` | `'nocounty'`) is part of the key, not an attribute of `(DisasterNumber, StateFIPS)`: the same disaster in the same state can have both an explicit statewide amount and a separate amount whose county code was simply missing, and the two must stay distinguishable because they carry different confidence. With it in the key, every non-key attribute depends on the whole key and no proper subset. **In BCNF.**
 
 > **This relation is where the design earns its keep.** 52.9% of all Public Assistance dollars land here — $150.1B against $133.4B county-scoped. It exists because 112,689 project rows carry `county = 'Statewide'` **and** a real, resolvable county code that is the applicant state agency's address, i.e. the state capital. Routing on the code would have moved $142,071,185,309 onto roughly twenty capital counties with no error raised anywhere. See correction #31.
 
@@ -430,9 +457,9 @@ FIPS, EventYear, EventCategory → EventCount, EventCountWeighted,
 ```
 
 Every measure depends on the whole key — a damage total is meaningless without all three of
-county, year and category. In 3NF *as a relation*.
+county, year and category. **In BCNF** *as a relation*.
 
-> **But it is a derived aggregate, and 3NF is the wrong lens.** Every value here is
+> **But it is a derived aggregate, and normal forms are the wrong lens.** Every value here is
 > computable from `StormEventCounty` ⋈ `StormEvent` ⋈ `EventType`, so by the standard
 > applied to the rest of this schema it should not exist at all. It exists because the
 > alternative is re-deriving it on every request over 1.8M bridge rows, and because
@@ -445,6 +472,36 @@ county, year and category. In 3NF *as a relation*.
 > their own lifespan, and wherever `PopulationBasis` cannot be established.
 > `PopulationBasis` (`'vintage'` | `'carried-forward'`) is the provenance flag, following
 > the same pattern as `StormEvent.FipsSource` and `StormEventCounty.ZoneResolution`.
+
+### Summary — normal form by relation
+
+Every entry below was verified by querying the loaded database for counterexamples, not reasoned from the schema. A relation is listed as BCNF only when every determinant found is a superkey.
+
+| Relation | Form | Offending dependency | Redundancy, measured |
+| :-- | :-- | :-- | :-- |
+| County | **BCNF** | — | — |
+| CountyFipsCrosswalk | **BCNF** | — | — |
+| CountyDemographic | **BCNF** | — | — |
+| EventType | **BCNF** | — | — |
+| StormEpisode | **BCNF** | — | — |
+| StormEvent | **BCNF** | — | — |
+| NoaaStateCrosswalk | **BCNF** | — | — |
+| FemaDisaster | **BCNF** | — | — |
+| FemaCountyDesignation | **BCNF** | — | — |
+| FemaDisasterCost | **BCNF** | — | — |
+| FemaPaCountyObligation | **BCNF** | — | — |
+| FemaPaStateObligation | **BCNF** | — | — |
+| **State** | 2NF | `CensusDivision → CensusRegion` (transitive) | 1 region value across 4–9 states per division; 56 rows total |
+| **ZoneCountyCrosswalk** | 1NF | `(StateCode, Zone) → ZoneName` (partial) | 4,807 rows / 4,039 zones; name repeats up to 10× |
+| **FemaAreaDesignation** | 1NF | `PlaceCode → AreaKind`; `(StateFIPS, PlaceCode) → DesignatedArea` (partial) | 1,598 rows / 423 areas; one name repeats 103× |
+| **StormEventCounty** | 1NF | `EventID → Allocation, AllocationMethod, ZoneResolution` (partial) | 1,791,657 rows / 1,660,974 events = 1.08 rows per event |
+| CountyYearSummary | BCNF as a relation | — | wholly derived; see note above |
+
+**No relation in this schema is in 3NF but not BCNF.** The dependency-preservation trade that motivates choosing 3NF over BCNF therefore never arises here: the twelve clean relations reach BCNF without cost, and the four departures are denormalizations chosen for other reasons, each reversible without losing a functional dependency.
+
+> **One known consequence of the `ZoneCountyCrosswalk` redundancy.** Because the zone name is stored once per overlapped county, two rows for the same zone can disagree — and in the NWS source they do, twice: `CO 065` carries both `Saguache` and `Saquache`, and `CO 072` carries both `Sangre de Cristo` and `Sangre de Christo`. Both are typos in the federal file, not loader defects; the rows are byte-faithful to [`bp16ap26.dbx`](../datasets/NOAA/bp16ap26.dbx) — lines 3857–3858 for `Saquache`, line 3879 for `Christo`, against 23 correct `Cristo` spellings elsewhere in the same file.
+>
+> They cost **zero** events, but only by accident of two mechanisms. `load/noaa_02_zone_bridge.sql` collapses each zone to one name with `min(zonename)`, and tier A also accepts an 8-character prefix match. For `CO 072`, `min()` selects the **misspelled** variant as the zone's canonical key, and all 270 of its events attribute successfully only because the first eight characters (`NORTHERN`) are unaffected. Had either typo fallen inside the first eight characters, tier A would have failed for the whole zone and the events would have been quarantined as `ZONE_NAME_MISMATCH` with no error raised. Choosing the canonical name by alphabetical accident rather than by evidence is the latent cost of the denormalization, and is the strongest argument for splitting out a `Zone` parent relation.
 
 ## Relational Schema
 
