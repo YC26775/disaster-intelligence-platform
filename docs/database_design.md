@@ -398,11 +398,11 @@ PlaceCode → AreaKind                        -- partial, 2NF violation
 StateFIPS, PlaceCode → DesignatedArea       -- partial, 2NF violation
 ```
 
-`AreaKind` is a pure function of `PlaceCode`: the loader computes it as `CASE WHEN place_code = '0' THEN 'statewide' ELSE 'sub_state' END`. Measured: zero counterexamples across 365 distinct place codes. `DesignatedArea` is a property of the place, not of the disaster that designated it — measured zero counterexamples across 423 distinct `(StateFIPS, PlaceCode)` pairs, with one area name repeating **up to 103 times** ("Navajo Nation", designated under 103 disasters).
+`DesignatedArea` is a property of the place, not of the disaster that designated it — measured zero counterexamples across 423 distinct `(StateFIPS, PlaceCode)` pairs, with one area name repeating **up to 103 times** ("Navajo Nation", designated under 103 disasters).
 
-> **Why it is kept, deliberately — and what should change.** The relation holds 1,598 rows describing 423 distinct areas, so the duplicated free text is on the order of a few hundred repeated strings in a table that is rebuilt wholesale from one file. The 2NF-correct form is a `DesignatedPlace(StateFIPS, PlaceCode → DesignatedArea)` parent plus a designation child carrying only the program flags.
->
-> `AreaKind` is the weaker case of the two and is worth changing independently: being a strict function of one key attribute, it is the same situation as `StormEvent.IsMarine` and should follow the same pattern — a `GENERATED ALWAYS ... STORED` column or a view expression rather than a loader-filled value. As it stands a future writer can set `AreaKind` to disagree with `PlaceCode` and nothing would object, which is exactly the failure mode correction #29 chose generation to prevent.
+> **`AreaKind` was the second partial dependency and is now resolved.** It is a pure function of `PlaceCode` (`'0'` → statewide, else sub_state) and used to be a plain column the loader filled in, so nothing prevented a future writer from storing `AreaKind = 'statewide'` on a tribal place code — the exact failure correction #9 fixed in the *data* while leaving the *rule* unenforced. Migration `011_areakind_generated.sql` makes it `GENERATED ALWAYS ... STORED`, the same mechanism as `StormEvent.IsMarine`: the database computes it, `load/fema_01_facts.sql` no longer writes it, and both `INSERT` and `UPDATE` of the column are now rejected by Postgres. Values are unchanged (464 statewide / 1,134 sub_state). A generated column is derived rather than stored-and-asserted, so it is no longer a dependency the relation has to answer for.
+
+> **Why the remaining dependency is kept, deliberately.** The relation holds 1,598 rows describing 423 distinct areas, so the duplicated free text is on the order of a few hundred repeated strings in a table that is rebuilt wholesale from one file. The 2NF-correct form is a `DesignatedPlace(StateFIPS, PlaceCode → DesignatedArea)` parent plus a designation child carrying only the program flags — worth doing if this relation ever gains independent writers, and not before.
 
 ### FemaDisasterCost
 
@@ -493,7 +493,7 @@ Every entry below was verified by querying the loaded database for counterexampl
 | FemaPaStateObligation | **BCNF** | — | — |
 | **State** | 2NF | `CensusDivision → CensusRegion` (transitive) | 1 region value across 4–9 states per division; 56 rows total |
 | **ZoneCountyCrosswalk** | 1NF | `(StateCode, Zone) → ZoneName` (partial) | 4,807 rows / 4,039 zones; name repeats up to 10× |
-| **FemaAreaDesignation** | 1NF | `PlaceCode → AreaKind`; `(StateFIPS, PlaceCode) → DesignatedArea` (partial) | 1,598 rows / 423 areas; one name repeats 103× |
+| **FemaAreaDesignation** | 1NF | `(StateFIPS, PlaceCode) → DesignatedArea` (partial) — `PlaceCode → AreaKind` resolved by migration 011 | 1,598 rows / 423 areas; one name repeats 103× |
 | **StormEventCounty** | 1NF | `EventID → Allocation, AllocationMethod, ZoneResolution` (partial) | 1,791,657 rows / 1,660,974 events = 1.08 rows per event |
 | CountyYearSummary | BCNF as a relation | — | wholly derived; see note above |
 
@@ -501,7 +501,11 @@ Every entry below was verified by querying the loaded database for counterexampl
 
 > **One known consequence of the `ZoneCountyCrosswalk` redundancy.** Because the zone name is stored once per overlapped county, two rows for the same zone can disagree — and in the NWS source they do, twice: `CO 065` carries both `Saguache` and `Saquache`, and `CO 072` carries both `Sangre de Cristo` and `Sangre de Christo`. Both are typos in the federal file, not loader defects; the rows are byte-faithful to [`bp16ap26.dbx`](../datasets/NOAA/bp16ap26.dbx) — lines 3857–3858 for `Saquache`, line 3879 for `Christo`, against 23 correct `Cristo` spellings elsewhere in the same file.
 >
-> They cost **zero** events, but only by accident of two mechanisms. `load/noaa_02_zone_bridge.sql` collapses each zone to one name with `min(zonename)`, and tier A also accepts an 8-character prefix match. For `CO 072`, `min()` selects the **misspelled** variant as the zone's canonical key, and all 270 of its events attribute successfully only because the first eight characters (`NORTHERN`) are unaffected. Had either typo fallen inside the first eight characters, tier A would have failed for the whole zone and the events would have been quarantined as `ZONE_NAME_MISMATCH` with no error raised. Choosing the canonical name by alphabetical accident rather than by evidence is the latent cost of the denormalization, and is the strongest argument for splitting out a `Zone` parent relation.
+> They cost zero events, but until recently only by accident of two mechanisms. `load/noaa_02_zone_bridge.sql` used to collapse each zone to one name with `min(zonename)`, and tier A also accepts an 8-character prefix match. For `CO 072`, `min()` selected the **misspelled** variant as the zone's canonical key, and all 270 of its events attributed successfully only because the first eight characters (`NORTHERN`) are unaffected. Had either typo fallen inside the first eight characters, tier A would have failed for the whole zone and the events would have been quarantined as `ZONE_NAME_MISMATCH` with no error raised — correctness resting on where in the string a federal typo happened to land.
+>
+> **Fixed.** The loader now builds `_zone_name`, holding every *distinct* spelling a zone is written under, and all three tiers accept a match against **any** of them instead of one chosen by `min()`. The rule is strictly more permissive than before, so it can only recover events, never lose them: re-running the bridge changed nothing (1,791,657 rows, 1,660,974 events, tiers 577,844 / 3,552 / 15,118 — identical). What changed is the failure mode. `CO 072` now matches the correct spelling **exactly** rather than surviving on the `NORTHERN` prefix, so a future typo anywhere in the string can no longer silently delete a zone's events. Cost: 4,041 rows instead of 4,039, because exactly two zones carry more than one spelling.
+>
+> The residual argument for splitting out a `Zone` parent is now about *visibility* rather than correctness — a parent relation could assert one name per zone and fail loudly on disagreement, turning an NWS typo into a reportable test failure instead of something the loader absorbs.
 
 ## Relational Schema
 

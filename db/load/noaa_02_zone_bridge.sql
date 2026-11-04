@@ -178,20 +178,64 @@ ON CONFLICT (eventid, fips) DO UPDATE
 -- sides into indexed temp tables turns every tier below into a plain
 -- equijoin on text.
 -- ---------------------------------------------------------------------
+-- _zone_key: one row per zone, carrying only the county count that the
+-- 1/N allocation needs. It deliberately holds NO name -- see _zone_name.
 CREATE TEMP TABLE _zone_key ON COMMIT DROP AS
 SELECT statecode,
        zone,
-       count(*)                      AS n_counties,
-       -- raw key: what the ORIGINAL gate compared, kept verbatim so tier A
-       -- stays byte-for-byte the rule it always was
-       upper(regexp_replace(min(zonename), '[^A-Za-z0-9]', '', 'g')) AS raw_key,
-       etl.zone_name_key(min(zonename))                              AS norm_key
+       count(*) AS n_counties
 FROM zone_county_crosswalk
 GROUP BY statecode, zone;
 
 CREATE INDEX ON _zone_key (statecode, zone);
-CREATE INDEX ON _zone_key (statecode, norm_key);
 ANALYZE _zone_key;
+
+-- ---------------------------------------------------------------------
+-- _zone_name: one row per zone per DISTINCT name it is written under.
+--
+-- WHY THIS IS NOT min(zonename).
+--
+-- zone_county_crosswalk stores the zone's name once per overlapped
+-- county, so a zone with N counties holds N copies of its own name. The
+-- previous code collapsed them with min(), i.e. it picked the
+-- alphabetically smallest spelling and compared against that one.
+--
+-- When the copies DISAGREE, min() picks by alphabet rather than by
+-- evidence -- and in the NWS source they do disagree, twice:
+--
+--   CO 065  'Saguache ...' / 'Saquache ...'        (lines 3857-3858)
+--   CO 072  'Sangre de Cristo' / '... Christo'     (line 3879, vs 23 OK)
+--
+-- For CO 072, min() selects the MISSPELLED variant as the zone's key
+-- ('Ch' < 'Cr'). All 270 of its events still matched, but only because
+-- tier A also accepts an 8-character prefix and the typo falls at
+-- character 20. Had it fallen inside the first 8, tier A would have
+-- failed for the entire zone and every one of those events would have
+-- been quarantined as ZONE_NAME_MISMATCH -- with no error raised, just
+-- a smaller number. Correctness rested on where in the string a federal
+-- typo happened to land.
+--
+-- Keeping every distinct spelling and accepting a match against ANY of
+-- them removes the choice instead of making it better. This is strictly
+-- more permissive than the old rule, so it can only ever recover events,
+-- never lose them.
+--
+-- Cost is negligible: 4,039 zones produce 4,041 rows, because exactly
+-- two zones in the current file carry more than one spelling.
+-- ---------------------------------------------------------------------
+CREATE TEMP TABLE _zone_name ON COMMIT DROP AS
+SELECT DISTINCT
+       statecode,
+       zone,
+       -- raw key: byte-for-byte the comparison tier A always made,
+       -- now evaluated per spelling rather than per zone
+       upper(regexp_replace(zonename, '[^A-Za-z0-9]', '', 'g')) AS raw_key,
+       etl.zone_name_key(zonename)                              AS norm_key
+FROM zone_county_crosswalk;
+
+CREATE INDEX ON _zone_name (statecode, zone);
+CREATE INDEX ON _zone_name (statecode, norm_key);
+ANALYZE _zone_name;
 
 CREATE TEMP TABLE _zone_ev ON COMMIT DROP AS
 SELECT e.eventid,
@@ -226,8 +270,12 @@ SELECT v.eventid, x.fips, 1.0 / k.n_counties, 'equal', 'direct'
 FROM _zone_ev v
 JOIN _zone_key k ON k.statecode = v.statecode AND k.zone = v.zone
 JOIN zone_county_crosswalk x ON x.statecode = k.statecode AND x.zone = k.zone
-WHERE v.raw_key = k.raw_key
-   OR left(v.raw_key, 8) = left(k.raw_key, 8)
+-- match against ANY spelling the file gives this zone, not one chosen
+-- for it by min() -- see _zone_name above
+WHERE EXISTS (SELECT 1 FROM _zone_name n
+               WHERE n.statecode = v.statecode AND n.zone = v.zone
+                 AND (v.raw_key = n.raw_key
+                   OR left(v.raw_key, 8) = left(n.raw_key, 8)))
 ON CONFLICT (eventid, fips) DO UPDATE
     SET allocation = EXCLUDED.allocation, allocationmethod = EXCLUDED.allocationmethod,
         zoneresolution = EXCLUDED.zoneresolution;
@@ -251,7 +299,9 @@ SELECT v.eventid, x.fips, 1.0 / k.n_counties, 'equal', 'normalized'
 FROM _zone_ev v
 JOIN _zone_key k ON k.statecode = v.statecode AND k.zone = v.zone
 JOIN zone_county_crosswalk x ON x.statecode = k.statecode AND x.zone = k.zone
-WHERE v.norm_key = k.norm_key
+WHERE EXISTS (SELECT 1 FROM _zone_name n
+               WHERE n.statecode = v.statecode AND n.zone = v.zone
+                 AND v.norm_key = n.norm_key)
   AND NOT EXISTS (SELECT 1 FROM storm_event_county b WHERE b.eventid = v.eventid)
 ON CONFLICT (eventid, fips) DO NOTHING;
 
@@ -279,11 +329,20 @@ ON CONFLICT (eventid, fips) DO NOTHING;
 -- HAVING count(*) = 1 aggregate over ~4,000 zones it is instant, and the
 -- uniqueness guarantee is identical -- a name only enters this table when
 -- exactly one zone in the state carries it.
+--
+-- Built from _zone_name, so a zone written under two spellings is
+-- reachable by either. The uniqueness guard counts DISTINCT ZONES, not
+-- rows: two spellings of the SAME zone must not look like a collision,
+-- and two different zones sharing a name must still be excluded. With
+-- count(*) over per-spelling rows both cases would be read wrong.
 CREATE TEMP TABLE _zone_by_name ON COMMIT DROP AS
-SELECT statecode, norm_key, min(zone) AS zone, min(n_counties) AS n_counties
-FROM _zone_key
-GROUP BY statecode, norm_key
-HAVING count(*) = 1;
+SELECT n.statecode, n.norm_key,
+       min(n.zone)        AS zone,
+       min(k.n_counties)  AS n_counties
+FROM _zone_name n
+JOIN _zone_key k ON k.statecode = n.statecode AND k.zone = n.zone
+GROUP BY n.statecode, n.norm_key
+HAVING count(DISTINCT n.zone) = 1;
 
 CREATE INDEX ON _zone_by_name (statecode, norm_key);
 ANALYZE _zone_by_name;

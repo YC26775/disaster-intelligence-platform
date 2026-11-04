@@ -107,16 +107,21 @@ ON CONFLICT (disasternumber, fips) DO UPDATE SET
 --   sub_state  = fips_county_code '000' AND real place code (1,134 rows)
 -- NOT a "statewide" boolean: treating all 1,598 as statewide would
 -- inflate every statewide-assistance metric by ~3.4x.
+--
+-- areakind is NOT written here. It is GENERATED ALWAYS from placecode
+-- (migration 011) because it is a function of the row, not a fact the
+-- source asserts -- the same reasoning as storm_event.ismarine. Writing
+-- it would be an error: Postgres rejects an INSERT into a generated
+-- column, which is exactly the protection wanted.
 -- ---------------------------------------------------------------------
 INSERT INTO femaareadesignation (
-    disasternumber, statefips, placecode, areakind, designatedarea,
+    disasternumber, statefips, placecode, designatedarea,
     ihprogramdeclared, iaprogramdeclared, paprogramdeclared, hmprogramdeclared
 )
 SELECT
     f.disaster_number,
     LPAD(f.fips_state_code, 2, '0'),
     f.place_code,
-    CASE WHEN f.place_code = '0' THEN 'statewide' ELSE 'sub_state' END,
     f.designated_area,
     bool_or(f.ih_program_declared = 1),
     bool_or(f.ia_program_declared = 1),
@@ -125,10 +130,8 @@ SELECT
 FROM raw.fema_declarations f
 WHERE f.fips_county_code = '000'
 GROUP BY f.disaster_number, LPAD(f.fips_state_code, 2, '0'), f.place_code,
-         CASE WHEN f.place_code = '0' THEN 'statewide' ELSE 'sub_state' END,
          f.designated_area
 ON CONFLICT (disasternumber, statefips, placecode) DO UPDATE SET
-    areakind          = EXCLUDED.areakind,
     designatedarea    = EXCLUDED.designatedarea,
     ihprogramdeclared = EXCLUDED.ihprogramdeclared,
     iaprogramdeclared = EXCLUDED.iaprogramdeclared,
