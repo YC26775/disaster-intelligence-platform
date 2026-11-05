@@ -91,7 +91,7 @@ if [ "${1:-}" = "--drop" ]; then
                                 femapacountyobligation, femapastateobligation, femadisastercost,
                                 femacountydesignation, femaareadesignation, femadisaster,
                                 countydemographic, countyfipscrosswalk, county, state,
-                                etl.reject_rows CASCADE;"
+                                etl.reject_rows, etl.unattributed CASCADE;"
 fi
 
 # --- schema -----------------------------------------------------------
@@ -108,6 +108,7 @@ psql_f "$SCRIPT_DIR/migrations/008_facts_fema_cost.sql"
 psql_f "$SCRIPT_DIR/migrations/009_summary.sql"
 psql_f "$SCRIPT_DIR/migrations/010_sort_indexes.sql"
 psql_f "$SCRIPT_DIR/migrations/011_areakind_generated.sql"
+psql_f "$SCRIPT_DIR/migrations/012_split_quarantine.sql"
 
 # --- census: stage ----------------------------------------------------
 step "Staging Census sources"

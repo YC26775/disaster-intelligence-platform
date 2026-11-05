@@ -22,9 +22,12 @@ def coverage() -> dict:
         SELECT
           (SELECT count(*) FROM storm_event)                                AS events_total,
           (SELECT count(*) FROM storm_event WHERE ismarine)                 AS events_marine,
-          (SELECT count(DISTINCT sourcekey) FROM etl.reject_rows
-            WHERE sourcesystem = 'NOAA'
-              AND reasoncode IN ('ZONE_UNMAPPED','ZONE_NAME_MISMATCH'))     AS events_unattributed,
+          -- etl.unattributed: events that LOADED but have no county.
+          -- Filtered on attribute, not on a hardcoded reason-code list,
+          -- so a new zone-resolution failure mode is counted here the
+          -- day it is added instead of silently dropping out.
+          (SELECT count(DISTINCT sourcekey) FROM etl.unattributed
+            WHERE sourcesystem = 'NOAA' AND attribute = 'county')           AS events_unattributed,
           (SELECT count(DISTINCT eventid) FROM storm_event_county)          AS events_attributed,
           (SELECT min(eventyear) FROM county_year_summary)                  AS year_min,
           (SELECT max(eventyear) FROM county_year_summary)                  AS year_max,

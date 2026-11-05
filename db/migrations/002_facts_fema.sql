@@ -5,7 +5,9 @@
 --   femadisaster            : 1 row per disaster
 --   femacountydesignation   : 1 row per (disaster, county)   FIPS NOT NULL
 --   femaareadesignation     : 1 row per (disaster, state, place)  -- no county
---   etl.reject_rows         : quarantine, shared with the NOAA loader
+--   etl.reject_rows         : rows that did NOT load, shared with NOAA
+--                             (etl.unattributed, for rows that DID load
+--                              with one NULL attribute, is in 012)
 --
 -- Safe to re-run: every CREATE is IF NOT EXISTS.
 -- =====================================================================
@@ -84,6 +86,11 @@ CREATE INDEX IF NOT EXISTS femaareadesignation_statefips_idx
 --    Unresolved codes are never silently dropped and never force-matched.
 --    The unique key makes re-running the loader idempotent instead of
 --    duplicating every reject on each pass.
+--
+--    Holds rows that did NOT load into any curated fact table. Rows that
+--    DID load but have one unresolved attribute go to etl.unattributed
+--    (migration 012) -- two grains, two tables, so that "it is in
+--    reject_rows" has exactly one meaning.
 -- ---------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS etl.reject_rows (
     rejectid     BIGSERIAL   PRIMARY KEY,

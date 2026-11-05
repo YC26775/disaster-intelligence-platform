@@ -31,6 +31,9 @@ BEGIN;
 -- which is exactly what happened when the Puerto Rico state crosswalk
 -- turned 5,194 UNMAPPED_FIPS rows into successful loads.
 -- ---------------------------------------------------------------------
+-- Only reject_rows: every FEMA failure here is a LOAD failure (the
+-- designation row reaches no curated table). This loader writes nothing
+-- to etl.unattributed, so there is nothing of its own to clear there.
 DELETE FROM etl.reject_rows WHERE sourcesystem = 'FEMA';
 
 -- ---------------------------------------------------------------------

@@ -317,7 +317,7 @@ IsMarine = f(SourceCZType, SourceZone)          -- GENERATED, not stored input
 
 > **`IsMarine` is a computed column and no normal form is violated.** It is a strict function of two attributes of the same row and is declared `GENERATED ALWAYS ... STORED`, so the database derives it — no writer can set it, and it cannot disagree with its inputs. It exists because the predicate is non-obvious and safety-critical: `SourceCZType='M'` alone misses 43,860 `'Z'` rows filed under marine pseudo-states (`GULF OF MEXICO`, `LAKE ERIE`), which are the **larger** group by nearly 6:1. Leaving it to each caller means the Gulf of Mexico eventually appears in a county ranking. See correction #29.
 >
-> Marine events are **out of scope**, not rejected: they are complete, correct rows that simply cannot have a county, and they still count toward national damage and casualty totals. Recording them in `reject_rows` instead — the first attempt — cost 78 MB of duplicated payload conveying nothing derivable and made "correct by nature" the largest entry in the quarantine (correction #29a).
+> Marine events are **out of scope**, not rejected: they are complete, correct rows that simply cannot have a county, and they still count toward national damage and casualty totals. Recording them in `reject_rows` instead — the first attempt — cost 78 MB of duplicated payload conveying nothing derivable and made "correct by nature" the largest entry in the quarantine (correction #29a). They belong in **neither** quarantine table: not a load failure, not an attribution failure (correction #34).
 
 ### NoaaStateCrosswalk
 
@@ -786,6 +786,62 @@ CountyYearMetrics = VIEW OVER CountyYearSummary(
     PerCapitaIsExact  = (PopulationBasis = 'vintage')
 )
 
+-- =====================================================================
+-- ETL instrumentation. Not curated relations -- these describe the
+-- LOADER, not the world, so the normal-form table above excludes them.
+--
+-- TWO tables because there are two grains, and one name cannot be
+-- honest about both (correction #34). The test is a single question:
+-- is the row in the curated fact table?
+--
+--   reject_rows   it is NOT. The row did not load; nothing downstream
+--                 can see it.                     grain: a SOURCE row
+--   unattributed  it IS. The row loaded; ONE attribute is NULL.
+--                 It still counts in every aggregate that does not
+--                 need that attribute.            grain: a CURATED row
+--
+-- Both are DERIVED, like every table downstream of raw: each loader
+-- DELETEs its own rows before rebuilding, so both describe the CURRENT
+-- rules rather than the union of every rule that ever ran. An
+-- append-only quarantine is a log of past bugs; a rebuilt one is a
+-- statement of current health, and only the second can shrink when a
+-- rule improves.
+--
+-- Marine events are in NEITHER: open water is in no county, which is
+-- SCOPE (StormEvent.IsMarine), not failure at either grain.
+-- =====================================================================
+
+etl.reject_rows(
+    RejectID     BIGSERIAL   PRIMARY KEY,
+    SourceSystem VARCHAR(20) NOT NULL,       -- 'NOAA' | 'FEMA' | 'FEMA_PA'
+    SourceKey    TEXT        NOT NULL,       -- natural id of the row that did NOT load
+    ReasonCode   VARCHAR(40) NOT NULL,
+    RawPayload   JSONB       NOT NULL,       -- the whole source row, so the
+                                             -- loss is reversible and the
+                                             -- dollars remain countable
+    LoadedAt     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (SourceSystem, SourceKey, ReasonCode)
+)
+
+etl.unattributed(
+    UnattributedID BIGSERIAL   PRIMARY KEY,
+    SourceSystem   VARCHAR(20) NOT NULL,
+    SourceKey      TEXT        NOT NULL,     -- key of the row that DID load
+    Attribute      VARCHAR(20) NOT NULL,     -- WHICH attribute is unresolved:
+                                             -- 'county' | 'damage'
+    ReasonCode     VARCHAR(40) NOT NULL,     -- why it could not be resolved
+    RawPayload     JSONB       NOT NULL,
+    LoadedAt       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (SourceSystem, SourceKey, ReasonCode),
+    CHECK (Attribute IN ('county','damage'))
+)
+-- Attribute exists so consumers filter on ONE column instead of each
+-- keeping a copy of the reason-code list -- five copies existed before,
+-- and every one would have silently omitted a code added later. It is
+-- load-bearing, not cosmetic: UNPARSEABLE_DAMAGE sits in this table but
+-- 48 of its 50 events ARE county-attributed, so "events with no county"
+-- read as the whole table would double-count them.
+
 ```
 
 ---
@@ -947,4 +1003,4 @@ Gaps 1–3 together are **2,098 of 1,766,965** county-attributed rows for 1996�
 
 **Connecticut is a structural split, not just a filter footgun.** All **6,542** CT events land on the 8 legacy counties (`IsHistorical = TRUE`); the 9 planning regions receive **zero** events. Population runs the other way: legacy counties are covered 1996–2019, planning regions 2020–2025. So `WHERE NOT IsHistorical` erases Connecticut from every ranking, and a per-capita join returns `NULL` for CT from 2020 on. Closing this needs the Census town→planning-region relationship file (out of MVP scope); until then CT must be reported as a disclosed exception rather than a zero.
 
-**Cross-source join strategy:** all three sources meet on the **canonical** 5-digit county FIPS — never on names. `County` and `State` are seeded from Census (most complete current authority) as the canonical set; every NOAA/FEMA raw code is resolved through `CountyFipsCrosswalk` **before** validation, so historical/renamed codes map to their canonical county instead of failing. Only codes with no canonical mapping are quarantined to an ETL reject table for review — reducing false quarantines to genuinely unknown geography rather than legitimate historical events.
+**Cross-source join strategy:** all three sources meet on the **canonical** 5-digit county FIPS — never on names. `County` and `State` are seeded from Census (most complete current authority) as the canonical set; every NOAA/FEMA raw code is resolved through `CountyFipsCrosswalk` **before** validation, so historical/renamed codes map to their canonical county instead of failing. Only codes with no canonical mapping are quarantined for review — reducing false quarantines to genuinely unknown geography rather than legitimate historical events. The quarantine is **two tables at two grains** (correction #34): `etl.reject_rows` for source rows that did not load at all, `etl.unattributed` for rows that loaded with one attribute left `NULL`.

@@ -4,23 +4,47 @@
 -- change as more years load, so the count assertions are scoped by year.
 -- =====================================================================
 
-\echo '=== 1. Nothing lost: loaded + rejected = raw ==='
--- Only LOAD failures belong in this reconciliation. UNPARSEABLE_DAMAGE and
--- the ZONE_* codes are ATTRIBUTION failures: the event IS in storm_event
--- (with NULL damage or NULL fips), so counting them here would claim rows
--- went missing that did not. An explicit allowlist, not a NOT IN list --
--- the latter silently miscounts every reason code added later, which is
--- exactly how the zone codes first broke this test.
+\echo '=== 1. Nothing lost: loaded + rejected = raw  (grain: the SOURCE row) ==='
+-- No reason-code allowlist any more. Before migration 012 this test had to
+-- enumerate the LOAD failure codes by hand, because the one quarantine
+-- table also held ATTRIBUTION failures -- events that ARE in storm_event
+-- with a NULL facet, and counting those here claimed rows went missing
+-- that had not. That hand-maintained list silently miscounted every code
+-- added later, which is exactly how the ZONE_* codes first broke this
+-- test. The split moved the distinction into the schema, so the correct
+-- set is now simply "all of etl.reject_rows" and cannot drift.
 SELECT (SELECT count(*) FROM raw.storm_events)                                        AS raw_rows,
        (SELECT count(*) FROM storm_event)                                             AS loaded,
        (SELECT count(DISTINCT sourcekey) FROM etl.reject_rows
-         WHERE sourcesystem='NOAA'
-           AND reasoncode IN ('UNMAPPED_FIPS','NAME_CODE_MISMATCH'))                  AS not_loaded,
+         WHERE sourcesystem='NOAA')                                                   AS not_loaded,
        CASE WHEN (SELECT count(*) FROM raw.storm_events)
                  = (SELECT count(*) FROM storm_event)
                  + (SELECT count(DISTINCT sourcekey) FROM etl.reject_rows
-                     WHERE sourcesystem='NOAA'
-                       AND reasoncode IN ('UNMAPPED_FIPS','NAME_CODE_MISMATCH'))
+                     WHERE sourcesystem='NOAA')
+            THEN 'PASS' ELSE 'FAIL' END AS result;
+
+\echo '=== 1b. GUARDRAIL -- nothing in reject_rows actually loaded ==='
+-- The property that makes test 1 meaningful, asserted directly instead of
+-- trusted: if an event is in reject_rows it must be absent from
+-- storm_event. Catches a loader that writes to the wrong table.
+SELECT count(*) AS rejected_yet_loaded,
+       CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS result
+FROM etl.reject_rows r
+JOIN storm_event e ON e.eventid::text = r.sourcekey
+WHERE r.sourcesystem='NOAA';
+
+\echo '=== 1c. GUARDRAIL -- everything in unattributed DID load ==='
+-- The mirror property. Every unattributed row must be present in
+-- storm_event; that is the whole difference between the two tables.
+SELECT (SELECT count(*) FROM etl.unattributed WHERE sourcesystem='NOAA') AS unattributed_rows,
+       (SELECT count(*) FROM etl.unattributed u
+         WHERE u.sourcesystem='NOAA'
+           AND NOT EXISTS (SELECT 1 FROM storm_event e
+                            WHERE e.eventid::text = u.sourcekey))        AS missing_from_storm_event,
+       CASE WHEN (SELECT count(*) FROM etl.unattributed u
+                   WHERE u.sourcesystem='NOAA'
+                     AND NOT EXISTS (SELECT 1 FROM storm_event e
+                                      WHERE e.eventid::text = u.sourcekey)) = 0
             THEN 'PASS' ELSE 'FAIL' END AS result;
 
 \echo '=== 2. GUARDRAIL -- zone/marine events carry NO county ==='
@@ -45,16 +69,24 @@ SELECT count(*) AS unclassified_labels,
 FROM event_type WHERE normalizedcategory = 'Unclassified';
 SELECT noaalabel FROM event_type WHERE normalizedcategory='Unclassified' ORDER BY 1;
 
-\echo '=== 6. Quarantine breakdown -- only known categories ==='
-\echo '    LOAD failures: UNMAPPED_FIPS, NAME_CODE_MISMATCH (row not in storm_event)'
-\echo '    ATTRIBUTION failures: UNPARSEABLE_DAMAGE, ZONE_* (row loaded, one facet failed)'
-\echo '    Marine events are NOT here -- open water is out of SCOPE, not a'
-\echo '    failure. See storm_event.ismarine and test 21.'
+\echo '=== 6. reject_rows breakdown -- LOAD failures only, known codes only ==='
+\echo '    The event is NOT in storm_event. Nothing downstream can see it.'
 SELECT reasoncode, count(*) AS n,
-       CASE WHEN reasoncode IN ('UNMAPPED_FIPS','NAME_CODE_MISMATCH',
-                                'UNPARSEABLE_DAMAGE','ZONE_UNMAPPED','ZONE_NAME_MISMATCH')
+       CASE WHEN reasoncode IN ('UNMAPPED_FIPS','NAME_CODE_MISMATCH')
             THEN 'PASS' ELSE 'FAIL' END AS result
 FROM etl.reject_rows WHERE sourcesystem='NOAA' GROUP BY 1 ORDER BY 2 DESC;
+
+\echo '=== 6b. unattributed breakdown -- ATTRIBUTION failures, known codes only ==='
+\echo '    The event IS in storm_event; one attribute is NULL. These events'
+\echo '    still count in every aggregate that does not need that attribute.'
+\echo '    Marine events are in NEITHER table -- open water is out of SCOPE,'
+\echo '    not a failure. See storm_event.ismarine and tests 21 and 23.'
+SELECT attribute, reasoncode, count(*) AS n,
+       CASE WHEN (attribute, reasoncode) IN (('county','ZONE_UNMAPPED'),
+                                             ('county','ZONE_NAME_MISMATCH'),
+                                             ('damage','UNPARSEABLE_DAMAGE'))
+            THEN 'PASS' ELSE 'FAIL' END AS result
+FROM etl.unattributed WHERE sourcesystem='NOAA' GROUP BY 1,2 ORDER BY 3 DESC;
 
 \echo '=== 7. Quarantined geography -- expect only PR(99xxx) and AK zone-as-C ==='
 SELECT rawpayload->>'state' AS state,
@@ -212,9 +244,13 @@ SELECT (SELECT count(*) FROM storm_event WHERE sourcecztype='C' AND fips IS NOT 
 WITH t AS (
     SELECT (SELECT count(*) FROM storm_event)                          AS loaded,
            (SELECT count(DISTINCT eventid) FROM storm_event_county)    AS attributed,
-           (SELECT count(DISTINCT sourcekey) FROM etl.reject_rows
-             WHERE sourcesystem='NOAA'
-               AND reasoncode IN ('ZONE_UNMAPPED','ZONE_NAME_MISMATCH')) AS quarantined,
+           -- attribute='county', not a list of reason codes: the question
+           -- is "which events lack a county", and one column answers it
+           -- however many codes exist. UNPARSEABLE_DAMAGE is in the same
+           -- table but attribute='damage', and 48 of its 50 events ARE
+           -- attributed -- counting it here would double-count them.
+           (SELECT count(DISTINCT sourcekey) FROM etl.unattributed
+             WHERE sourcesystem='NOAA' AND attribute='county')           AS quarantined,
            (SELECT count(*) FROM storm_event WHERE ismarine)           AS out_of_scope
 )
 SELECT loaded, attributed, quarantined, out_of_scope,
@@ -230,20 +266,31 @@ FROM t;
 SELECT count(*) AS attributed_yet_quarantined,
        CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS result
 FROM (SELECT DISTINCT eventid FROM storm_event_county) b
-JOIN etl.reject_rows j
+JOIN etl.unattributed j
   ON j.sourcesystem='NOAA' AND j.sourcekey = b.eventid::text
- AND j.reasoncode IN ('ZONE_UNMAPPED','ZONE_NAME_MISMATCH');
+ AND j.attribute = 'county';
 
-\echo '=== 23. Marine is SCOPE, not quarantine -- reject_rows holds none ==='
+\echo '=== 23. Marine is SCOPE -- NEITHER quarantine table holds any ==='
 \echo '    Guards against the retired MARINE_NO_COUNTY design coming back,'
-\echo '    e.g. by a rebuild against an older loader.'
-SELECT (SELECT count(*) FROM storm_event WHERE ismarine)            AS marine_events,
-       (SELECT count(*) FROM etl.reject_rows
-         WHERE sourcesystem='NOAA' AND reasoncode='MARINE_NO_COUNTY') AS marine_in_quarantine,
-       CASE WHEN (SELECT count(*) FROM etl.reject_rows
-                   WHERE sourcesystem='NOAA' AND reasoncode='MARINE_NO_COUNTY') = 0
-             AND (SELECT count(*) FROM storm_event WHERE ismarine) > 0
-            THEN 'PASS' ELSE 'FAIL' END AS result;
+\echo '    e.g. by a rebuild against an older loader. Checks both tables:'
+\echo '    marine is not a load failure and not an attribution failure, so'
+\echo '    it belongs in neither -- it is carried by storm_event.ismarine.'
+WITH m AS (
+    SELECT (SELECT count(*) FROM storm_event WHERE ismarine) AS marine_events,
+           (SELECT count(*) FROM etl.reject_rows
+             WHERE sourcesystem='NOAA' AND reasoncode='MARINE_NO_COUNTY') AS in_reject_rows,
+           (SELECT count(*) FROM etl.unattributed
+             WHERE sourcesystem='NOAA' AND reasoncode='MARINE_NO_COUNTY') AS in_unattributed,
+           (SELECT count(*) FROM etl.unattributed u
+             WHERE u.sourcesystem='NOAA'
+               AND EXISTS (SELECT 1 FROM storm_event e
+                            WHERE e.eventid::text=u.sourcekey AND e.ismarine)) AS any_marine_unattributed
+)
+SELECT marine_events, in_reject_rows, in_unattributed, any_marine_unattributed,
+       CASE WHEN in_reject_rows = 0 AND in_unattributed = 0
+             AND any_marine_unattributed = 0 AND marine_events > 0
+            THEN 'PASS' ELSE 'FAIL' END AS result
+FROM m;
 
 \echo '=== 24. GUARDRAIL -- the INFERRED half of ismarine never swallows a real state ==='
 \echo '    ismarine has two clauses and they need different standards.'

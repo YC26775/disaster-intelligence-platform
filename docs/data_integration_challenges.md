@@ -453,12 +453,14 @@ zones would fail the build rather than quietly mis-attribute events.
 #### 6.2.2 Complete accounting: scope vs. failure
 
 The event itself always loads into `storm_event` with `FIPS NULL`; only the county
-attribution fails. These are excluded from verify test 1's load reconciliation.
+attribution fails. That makes these **attribution** failures, not load failures, so they are
+recorded in `etl.unattributed` rather than `etl.reject_rows` — see 6.2.4 for why those are
+two tables — and are excluded from verify test 1's load reconciliation.
 
-| reason | meaning |
-| :-- | :-- |
-| `ZONE_UNMAPPED` | zone key absent from the current NWS file **and** the name did not uniquely identify a successor zone |
-| `ZONE_NAME_MISMATCH` | zone present but NOAA's name disagrees **even after normalisation** — possible redraw/reuse |
+| reason | `attribute` | meaning |
+| :-- | :-- | :-- |
+| `ZONE_UNMAPPED` | `county` | zone key absent from the current NWS file **and** the name did not uniquely identify a successor zone |
+| `ZONE_NAME_MISMATCH` | `county` | zone present but NOAA's name disagrees **even after normalisation** — possible redraw/reuse |
 
 **The defect this fixed.** Marine rows used to be written nowhere at all — correctly absent
 from the bridge, and correctly absent from quarantine. The reasoning was sound ("no failure
@@ -561,12 +563,104 @@ attributed 1,660,974 + quarantined 89,181 + out-of-scope 51,373 = loaded 1,801,5
                                                                   unaccounted = 0
 ```
 
-The third term is **counted by predicate, not stored**. The audit property is identical and
-nothing accumulates. Verify test 21 asserts the identity; test 22 asserts no event is *both*
-attributed and quarantined (which is what stops a stale reject from making 21 balance by
-cancelling its own double-count); test 23 asserts `MARINE_NO_COUNTY` never comes back.
+Each term reads from exactly one place: `storm_event_county` for the first,
+`etl.unattributed WHERE attribute = 'county'` for the second, and
+`storm_event WHERE ismarine` for the third. The third is **counted by predicate, not
+stored** — the audit property is identical and nothing accumulates.
 
-#### 6.2.3 What is left, and why it is not fixable here
+The second term filters on **`attribute`, not on a list of reason codes**. This matters:
+`etl.unattributed` also holds 50 `UNPARSEABLE_DAMAGE` rows, and **48 of those events are
+successfully attributed to counties** — their damage string failed to parse, not their
+geography. Counting the table wholesale would double-count those 48 and the identity would
+break. One column makes the right subset unambiguous and immune to a new reason code being
+added later.
+
+Verify test 21 asserts the identity; test 22 asserts no event is *both* attributed and
+unattributed (which is what stops a stale row from making 21 balance by cancelling its own
+double-count); test 23 asserts `MARINE_NO_COUNTY` never comes back to **either** table.
+Tests 1b and 1c assert the defining property of each table directly — nothing in
+`reject_rows` is present in `storm_event`, and everything in `unattributed` is.
+
+#### 6.2.3 Two quarantine tables, because there are two grains
+
+One table, `etl.reject_rows`, originally held everything any loader could not fully process.
+That turned out to be two categorically different things, and the single name was accurate
+for one of them and actively misleading for the other.
+
+| | the source row is… | the curated row is… | table |
+| :-- | :-- | :-- | :-- |
+| **load failure** | not loaded | **absent** | `etl.reject_rows` |
+| **attribution failure** | loaded | **present**, one attribute `NULL` | `etl.unattributed` |
+
+The test is one question: **is the row in the curated fact table?**
+
+```
+etl.reject_rows    NOAA     UNMAPPED_FIPS           2,418    0 of 2,418 in storm_event
+                   NOAA     NAME_CODE_MISMATCH         39    0 of    39 in storm_event
+                   FEMA     UNMAPPED_FIPS              83    designation row dropped
+                   FEMA_PA  PA_UNMAPPED_FIPS           23    in neither obligation table
+                   FEMA_PA  PA_NAME_CODE_MISMATCH     612    in neither obligation table
+                   FEMA_PA  COST_ORPHAN_DISASTER       28    not in femadisastercost
+                                                   ──────
+                                                    3,203
+
+etl.unattributed   NOAA     ZONE_UNMAPPED          64,424    loaded, fips NULL
+                   NOAA     ZONE_NAME_MISMATCH     24,757    loaded, fips NULL
+                   NOAA     UNPARSEABLE_DAMAGE         50    loaded, damage NULL
+                                                   ──────
+                                                   89,231
+```
+
+**Why the old name was wrong, not just imprecise.** A reader who finds 89,181 NOAA rows in a
+table called `reject_rows` concludes 89,181 events are missing from `storm_event`. They are
+not. Every one is loaded, and collectively they carry **$174.87 billion** of property
+damage, 45 distinct event types and a 1996–2026 date range. They count in every aggregate
+that does not need geography — events per year, damage by decade, hail frequency trends.
+Only `fips` is `NULL`. Describing them as rejected overstates the failure rate by **36×**
+(3,203 real load failures read as 92,434) and invites exactly the wrong remedy.
+
+**The bug it already caused.** Verify test 1 asserts `raw = loaded + rejected`. When the
+`ZONE_*` codes were added to the shared table that test began **failing**, because it was
+subtracting rows that had in fact loaded. The fix at the time was a hand-maintained
+allowlist of load-failure reason codes inside the test. That worked, but it put the grain
+distinction in the **test** rather than in the **schema**, so:
+
+- every future query had to rediscover it, and four verify tests plus the `/meta` endpoint
+  each ended up carrying their own copy of the reason-code list;
+- the list was a silent-failure mode by construction — any reason code added later was
+  omitted from it by default, which is precisely how the `ZONE_*` codes broke the test in
+  the first place.
+
+After the split, test 1's correct set is simply *all of* `etl.reject_rows`, which is what a
+reader assumes it is. The allowlist is gone and cannot drift.
+
+**The `attribute` column.** `etl.unattributed` carries one column `reject_rows` has no use
+for: *which* attribute is unresolved (`'county'` or `'damage'`). Consumers filter on that
+instead of enumerating reason codes — five independent copies of the same list collapsed to
+one column, and a new zone-resolution failure mode is counted correctly the day it is added.
+This is not cosmetic: `UNPARSEABLE_DAMAGE` lives in the same table but **48 of its 50 events
+are successfully attributed to counties**, so a consumer counting "events with no county" by
+reading the table wholesale would double-count them and break the 6.2.2 identity.
+
+**Marine events are in neither table.** Open water is in no county, so that is not a failure
+at either grain — it is **scope**, carried by `storm_event.ismarine` (correction #29a).
+Verify test 23 now asserts `MARINE_NO_COUNTY` is absent from *both* tables.
+
+> **The rule.** A reconciliation is only meaningful at a stated grain, and "nothing is lost"
+> has to say lost *from what*. Rows missing from the source load and attributes missing from
+> a loaded row are different claims about different things; one table serving both forces the
+> reason code to carry the distinction, and every consumer to know it. Put the grain in the
+> schema and the queries get simpler, not just clearer.
+>
+> The row-level form: **a failed attribute is not a failed record.** Null the attribute,
+> record why, keep the record.
+
+Both tables are rebuilt by every loader run (7.3), so both always describe the current
+rules. Verify tests 1b and 1c assert each table's defining property directly rather than
+trusting it: nothing in `reject_rows` is present in `storm_event`, and everything in
+`unattributed` is.
+
+#### 6.2.4 What is left, and why it is not fixable here
 
 | bucket | events | recoverable? |
 | :-- | --: | :-- |
@@ -681,7 +775,7 @@ VI/AS/GU are mapped too but still quarantine, because `county` has no rows for t
 Gazetteer excludes territories). That is now the *honest* reason — a county-dimension gap,
 not a state mismatch — and it points at the real fix.
 
-### 7.3 reject_rows must be rebuilt, not appended
+### 7.3 The quarantine tables must be rebuilt, not appended
 
 Fixing 4.2 exposed a latent bug: the loaders only ever `INSERT ... ON CONFLICT DO NOTHING`
 into `etl.reject_rows`. An event that used to fail and now succeeds kept its stale reject row
@@ -689,6 +783,12 @@ for ever, so the quarantine would have permanently over-reported by 5,194. Both 
 now `DELETE FROM etl.reject_rows WHERE sourcesystem = ...` before rebuilding it — the reject
 table is derived like everything else downstream of `raw`, and must reflect the current
 loader rather than the union of every loader that ever ran.
+
+The same applies to `etl.unattributed` (6.2.3), which the NOAA loader clears alongside it.
+An append-only quarantine is a **log of every bug that ever existed**; a rebuilt one is a
+**statement of current health**, and only the second can shrink when a rule improves. The
+difference is not academic — it is what let 5,194 Puerto Rico rows leave the table the moment
+the state crosswalk landed, instead of needing a manual purge nobody would have remembered.
 
 
 ---
@@ -1134,6 +1234,7 @@ Final loaded scale: **1,801,528 storm events · 5,214 disasters · 96,610 county
 | 31 | **A $142 BILLION silent mis-resolution, caught before it shipped.** 112,689 PA project rows carry `county = 'Statewide'` **and** a real, resolvable county code. The code is the **applicant's** address — for a state agency, the capital: WV→Kanawha, LA→East Baton Rouge, FL→Leon, NY→Albany, TX→Travis, PR→San Juan. Attributing on the code would have put **$142,071,185,309 — roughly half of all PA money ever obligated — onto about twenty capital counties**, and nothing would have errored: the codes resolve, the counties are real, every join succeeds. Kanawha County WV would have appeared to receive billions it never saw. | **Critical** | The same rule that caught Oklahoma, three orders of magnitude larger: **a code that resolves is necessary but not sufficient — the NAME must corroborate it.** `'Statewide'` is a scope declaration that **outranks** the county code, so those dollars route to `FemaPaStateObligation`. Verify **FC-4** recomputes the bucket straight from raw, independently of the loader, and asserts an exact match (117,228 rows / $142,071,185,309). Separately, 4,379 of 4,991 other code↔name disagreements proved to be pure formatting (`"Baltimore, City of"` vs `"Baltimore city"`) and are rescued by splitting at the comma; the remaining **612 are genuine FEMA errors** (`Frederick County` carrying Cambria County's code) and are quarantined. |
 | 32 | `FemaDisasterCost` first asserted money `>= 0` and failed instantly on disaster 3428 (COVID-19), whose PA total is **−$23,499,530.30**. | **Major** | The constraint was wrong, not the data. **Deobligation is real**: FEMA reverses money after audit or closeout, and 3,725 project rows carry a negative `totalObligated` (−$515M in all, largest single reversal −$372,687,108). Money columns are now unconstrained in sign; only **counts** are checked non-negative. Verify **FC-7** asserts the negatives survived, because a loader that clamped them to zero would break the dollar reconciliation and overstate federal spending. |
 | 33 | Three ways the cost data will mislead if presented without disclosure. | **Major** | (a) **52.9% of PA dollars are not county-attributable** ($150.1B state-scoped vs $133.4B county-scoped) — a per-county ranking is built on under half the money. (b) Obligations **accrue for years** — Katrina's row was still refreshing in 2026 — so `SourceRefresh` is a **disclosure column**, not metadata: every figure means *obligated as of*, never *final*. (c) The two files **disagree by $752,672,211** with the summary higher in 721 disasters and lower in 11, and this is **not staleness** (identical `lastRefresh`) — the project file simply does not break out every obligation, so county figures are a structural **undercount**. Use disaster totals for "what did it cost", county figures only for relative geographic distribution. |
+| 34 | `etl.reject_rows` held failures at **two different grains**: rows that never loaded (3,203) and rows that loaded with one unresolved attribute (89,231). The name is accurate for the first and misleading for the second — 89,181 zone events in a table called "rejects" read as 89,181 events missing from `storm_event`, when every one is loaded and they collectively carry **$174.87 bn** of damage across 45 event types, counting in every aggregate that does not need geography. The failure rate appeared **36× worse** than it is. This had already caused a real bug: verify test 1 (`raw = loaded + rejected`) broke when the `ZONE_*` codes were added, and was patched with a hand-maintained allowlist of load-failure codes **inside the test** — putting the grain distinction in the test rather than the schema, where any later reason code was omitted from it by default. Four verify tests and the `/meta` endpoint each carried their own copy of that list. | **Major** | Split in migration `012` into `etl.reject_rows` (did not load; grain = source row) and `etl.unattributed` (did load, one attribute `NULL`; grain = curated row). Test 1's allowlist is gone — the correct set is now *all of* `reject_rows`. `etl.unattributed` adds an `attribute` column (`'county'` / `'damage'`), so the five duplicated reason-code lists collapse to one filter; this is load-bearing, since `UNPARSEABLE_DAMAGE` sits in the same table but **48 of its 50 events ARE county-attributed**, and reading the table wholesale would double-count them and break the 6.2.2 identity. New verify tests 1b and 1c assert each table's defining property directly (nothing in `reject_rows` is in `storm_event`; everything in `unattributed` is); test 23 now checks `MARINE_NO_COUNTY` against **both** tables. Backfill is idempotent and all 143 checks pass with every bucket count unchanged. **The rule: a reconciliation is only meaningful at a stated grain — a failed attribute is not a failed record.** |
 
 > **Superseded:** correction #13 (PR has no population; NOAA PR quarantined) is closed by #22–#24. Correction #4 above (statewide → `FIPS NULL` + `IsStatewide`) is replaced by #9; correction #5 (per-capita undefined before 2009) is replaced by #12; correction #10's disposition is refined by #16. **Correction #3** ("zone events excluded from county-level aggregates") is superseded by #20 and #28 — zone events are now *attributed* through `StormEventCounty`, not excluded. **Correction #29's first implementation** (`MARINE_NO_COUNTY` in `reject_rows`) is retired by #29a.
 >

@@ -95,6 +95,10 @@ db/
     006_zone_resolution.sql   etl.zone_name_key(), storm_event_county.zoneresolution
     007_event_scope.sql       storm_event.ismarine (GENERATED -- marine = out of scope)
     008_facts_fema_cost.sql   femadisastercost, femapacountyobligation, femapastateobligation
+    009_summary.sql           county_year_summary, county_year_metrics (VIEW)
+    010_sort_indexes.sql      covering indexes for the API's sort paths
+    011_areakind_generated.sql  femaareadesignation.areakind -> GENERATED
+    012_split_quarantine.sql  etl.unattributed; splits the quarantine by grain
   seeds/        curated rows that have no source file (hand-researched, few, stable)
     001_county_historical.sql       12 retired split/regroup county codes
     002_countyfipscrosswalk.sql      5 rename/merge code changes
@@ -121,7 +125,7 @@ Naming: `<dataset>_<NN>_<step>.sql`.
 | Schema | Contents | Rule |
 | :-- | :-- | :-- |
 | `raw` | `raw.fema_declarations`, `raw.storm_events` | Immutable mirror of the source file. Never edited, never fixed in place. Stands in for the S3 raw lake. |
-| `etl` | `etl.reject_rows`, later watermarks/batch history | Operational plumbing. Derived and rebuildable, but never analytical — no API query reads from it. |
+| `etl` | `etl.reject_rows`, `etl.unattributed`, later watermarks/batch history | Operational plumbing. Derived and rebuildable, but never analytical — no API query reads from it. |
 | `public` | dimensions, curated facts, rollups, views | All derived. Any table here can be dropped and rebuilt from `raw` + this directory. |
 
 The split makes the API's security boundary **structural**: its read-only role is granted on
@@ -172,7 +176,8 @@ Expected row counts on success:
 | `staging_*` | 0 | | `etl.reject_rows` (FEMA) | 83 |
 | `noaa_state_crosswalk` | 4 | | of which PR (`72*`) | 2,340 |
 | `raw.storm_events` (1996–2026) | 1,803,985 | | `storm_event` | 1,801,528 |
-| `storm_episode` | 397,177 | | `etl.reject_rows` (NOAA) | 91,688 |
+| `storm_episode` | 397,177 | | `etl.reject_rows` (NOAA) | 2,457 |
+| | | | `etl.unattributed` (NOAA) | 89,231 |
 | `event_type` | 66 | | `raw.nws_zone_county` | 4,875 |
 | `zone_county_crosswalk` | 4,807 | | `storm_event_county` | 1,791,657 |
 
@@ -194,33 +199,54 @@ than events because a zone event fans out to every county its zone overlaps.
 `countydemographic` includes **2,340 Puerto Rico rows**, of which **234 are interpolated**
 (`source = 'PR-99-1-INT'`, 1996-1998).
 
-### Reading `etl.reject_rows` correctly
+### Reading the two quarantine tables correctly
 
-| reason | rows | what it means |
+The quarantine is **two tables, because there are two grains.** One question tells them
+apart: **is the row in the curated fact table?**
+
+`etl.reject_rows` — it is **not**. The row did not load; nothing downstream can see it.
+
+| reason | rows | |
 | :-- | --: | :-- |
-| `ZONE_UNMAPPED` | 64,424 | attribution failure — zone retired, no successor in the NWS file |
-| `ZONE_NAME_MISMATCH` | 24,757 | attribution failure — zone number redrawn or reused |
-| `UNMAPPED_FIPS` | 2,418 | **load** failure — row is not in `storm_event` |
-| `UNPARSEABLE_DAMAGE` | 50 | attribution failure — event loaded, damage NULL |
-| `NAME_CODE_MISMATCH` | 39 | **load** failure — row is not in `storm_event` |
+| `UNMAPPED_FIPS` | 2,418 | built code is not a county and no unambiguous name match |
+| `NAME_CODE_MISMATCH` | 39 | code resolves to a real county, `cz_name` names a different one |
 
-Only `UNMAPPED_FIPS` and `NAME_CODE_MISMATCH` mean a row failed to load; the rest loaded
-fine and failed one facet.
+`etl.unattributed` — it **is**. The row loaded; one attribute is `NULL`. These events still
+count in every aggregate that does not need that attribute.
 
-**Marine events are NOT in here.** They are out of **scope**, not failures — see
-`storm_event.ismarine`. The books close on three terms:
+| reason | `attribute` | rows | |
+| :-- | :-- | --: | :-- |
+| `ZONE_UNMAPPED` | `county` | 64,424 | zone retired, no successor in the NWS file |
+| `ZONE_NAME_MISMATCH` | `county` | 24,757 | zone number redrawn or reused |
+| `UNPARSEABLE_DAMAGE` | `damage` | 50 | event loaded, damage columns `NULL` |
+
+**Filter `etl.unattributed` on `attribute`, not on reason codes.** "Events with no county" is
+`WHERE attribute = 'county'` — 89,181 rows, not the table's 89,231. The other 50 are
+`UNPARSEABLE_DAMAGE`, and **48 of them ARE county-attributed**; counting the table wholesale
+double-counts those 48 and breaks the identity below.
+
+**Why two tables.** 89,181 zone events in a table called `reject_rows` read as 89,181 events
+missing from `storm_event`. They are not — all are loaded, carrying **$174.87 bn** of damage
+across 45 event types and 1996–2026, and only `fips` is `NULL`. One name made the failure
+rate look **36× worse** than it is (3,203 real load failures vs 92,434 rows), and the
+distinction had to be re-stated in every query that touched the table — four verify tests and
+the `/meta` endpoint each carried their own copy of the reason-code list, which is how the
+`ZONE_*` codes once broke verify test 1. Split in migration `012`; see correction #34.
+
+**Marine events are in NEITHER table.** They are out of **scope** — not a load failure, not
+an attribution failure — see `storm_event.ismarine`. The books close on three terms:
 
 ```
 attributed 1,660,974 + quarantined 89,181 + out-of-scope 51,373 = loaded 1,801,528
                                                                   unaccounted = 0
 ```
 
-> **Design rule.** `reject_rows` holds only what would otherwise be **lost** — an unloaded
+> **Design rule.** Quarantine holds only what would otherwise be **lost** — an unloaded
 > row's payload, or a verdict that cannot be re-derived. Anything derivable from the fact
 > itself belongs as a **column on the fact**. Marine was briefly quarantined as
 > `MARINE_NO_COUNTY`; it added 78 MB of duplicated payload conveying nothing, grew ~3,000
 > rows a year, and made "correct by nature" the largest entry in the table. Retired in
-> migration `007`. **Scope → column. Failure → quarantine.**
+> migration `007`. **Scope → column. Failure → quarantine, at the grain that failed.**
 
 ## Source files
 
@@ -307,7 +333,7 @@ more defensive than the file formats suggest.
   alone misses the *larger* group, 43,860 `cz_type='Z'` rows under marine pseudo-states like
   `GULF OF MEXICO` — so it is materialised once as a `GENERATED` column rather than left to
   each caller. Marine events still count toward national damage and casualty totals.
-- **Marine is scope, not failure**, so it is a column and not a `reject_rows` entry. Verify
+- **Marine is scope, not failure**, so it is a column and in neither quarantine table. Verify
   tests 21–24 hold the line, including that the retired `MARINE_NO_COUNTY` code never
   returns.
 - **⚠️ FEMA `county = 'Statewide'` rows carry a REAL county code, and it is a trap.** The code
@@ -345,5 +371,7 @@ more defensive than the file formats suggest.
 - **`countydemographic` holds 234 MODELLED rows** — PR 1996-1998, `source = 'PR-99-1-INT'`,
   interpolated because Census publishes no annual PR municipio series for the 1990s. Every
   other row is a published figure. Exclude with `source NOT LIKE '%-INT'`.
-- **`etl.reject_rows` is rebuilt, not appended.** Each fact loader deletes its own source's
-  rejects first, so a row that starts loading successfully stops being reported as rejected.
+- **Both quarantine tables are rebuilt, not appended.** Each fact loader deletes its own
+  source's rows first, so a row that starts loading successfully stops being reported as
+  rejected. An append-only quarantine is a log of every past bug; a rebuilt one is a
+  statement of current health, and only the second can shrink when a rule improves.

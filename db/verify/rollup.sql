@@ -148,9 +148,8 @@ FROM county_year_summary s;
 \echo '    understating it by this much.'
 SELECT (SELECT count(*) FROM storm_event)                                  AS all_events,
        (SELECT count(*) FROM storm_event WHERE ismarine)                   AS marine_excluded,
-       (SELECT count(DISTINCT sourcekey) FROM etl.reject_rows
-         WHERE sourcesystem='NOAA'
-           AND reasoncode IN ('ZONE_UNMAPPED','ZONE_NAME_MISMATCH'))       AS unattributed_excluded,
+       (SELECT count(DISTINCT sourcekey) FROM etl.unattributed
+         WHERE sourcesystem='NOAA' AND attribute='county')                 AS unattributed_excluded,
        (SELECT sum(eventcountweighted) FROM county_year_summary)::numeric(14,2) AS in_rollup;
 
 \echo '=== RU-11. Spot check: Harris County TX, Hurricane Harvey year ==='

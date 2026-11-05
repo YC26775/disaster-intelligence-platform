@@ -115,7 +115,7 @@ BEGIN;
 -- Keyed on allocationmethod='equal', not on zoneresolution, so it also
 -- catches rows written before 006 added the provenance column.
 -- ---------------------------------------------------------------------
-DELETE FROM etl.reject_rows
+DELETE FROM etl.unattributed
  WHERE sourcesystem = 'NOAA'
    AND reasoncode IN ('ZONE_UNMAPPED','ZONE_NAME_MISMATCH',
                       -- retired by migration 007: marine is SCOPE, not a
@@ -123,6 +123,14 @@ DELETE FROM etl.reject_rows
                       -- deleted here so a database built under the old
                       -- design is cleaned up by a plain loader re-run.
                       'MARINE_NO_COUNTY');
+
+-- Same codes in the OLD shared table. Migration 012 moved them to
+-- etl.unattributed, but a database that ran an older loader after that
+-- migration could still hold them here; clearing both keeps a plain
+-- re-run sufficient to converge, with no ordering requirement.
+DELETE FROM etl.reject_rows
+ WHERE sourcesystem = 'NOAA'
+   AND reasoncode IN ('ZONE_UNMAPPED','ZONE_NAME_MISMATCH','MARINE_NO_COUNTY');
 
 DELETE FROM storm_event_county WHERE allocationmethod = 'equal';
 
@@ -359,11 +367,16 @@ WHERE NOT EXISTS (SELECT 1 FROM _zone_key k
 ON CONFLICT (eventid, fips) DO NOTHING;
 
 -- ---------------------------------------------------------------------
--- STEP 7 -- quarantine the zone events that could NOT be attributed.
+-- STEP 7 -- record the zone events that could NOT be attributed.
 --
--- These reason codes describe an ATTRIBUTION failure, not a load failure:
--- the event itself is in storm_event with FIPS NULL. verify test 1's
--- reconciliation counts only load failures, so these are excluded there.
+-- These are ATTRIBUTION failures, not load failures: the event itself is
+-- in storm_event with FIPS NULL, and counts in every aggregate that does
+-- not need geography. So they go to etl.unattributed, NOT reject_rows
+-- (migration 012) -- the grain distinction now lives in the schema
+-- instead of in an allowlist inside verify test 1.
+--
+-- attribute='county': what is unresolved is which counties the zone
+-- covers. Nothing else about the event is in doubt.
 --
 --   ZONE_UNMAPPED        zone key absent from the current NWS file AND the
 --                        name did not uniquely identify a successor zone
@@ -375,8 +388,8 @@ ON CONFLICT (eventid, fips) DO NOTHING;
 -- Marine events never reach here: _zone_ev requires sourcezone IS NOT
 -- NULL, which excludes them by construction.
 -- ---------------------------------------------------------------------
-INSERT INTO etl.reject_rows (sourcesystem, sourcekey, reasoncode, rawpayload)
-SELECT 'NOAA', v.eventid::text,
+INSERT INTO etl.unattributed (sourcesystem, sourcekey, attribute, reasoncode, rawpayload)
+SELECT 'NOAA', v.eventid::text, 'county',
        CASE WHEN k.statecode IS NULL THEN 'ZONE_UNMAPPED' ELSE 'ZONE_NAME_MISMATCH' END,
        to_jsonb(r)
 FROM _zone_ev v

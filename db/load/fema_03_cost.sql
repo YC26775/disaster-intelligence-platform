@@ -13,6 +13,9 @@ BEGIN;
 -- on different things (gmProjectId vs disaster+area) and would collide on
 -- sourcekey if they shared a namespace.
 -- ---------------------------------------------------------------------
+-- Only reject_rows: every FEMA_PA failure is a LOAD failure (the project
+-- row reaches neither obligation table, the summary row reaches no cost
+-- row). This loader writes nothing to etl.unattributed.
 DELETE FROM etl.reject_rows WHERE sourcesystem = 'FEMA_PA';
 
 -- ---------------------------------------------------------------------

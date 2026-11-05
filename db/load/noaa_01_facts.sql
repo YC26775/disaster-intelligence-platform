@@ -41,7 +41,8 @@ BEGIN;
 -- which is exactly what happened when the Puerto Rico state crosswalk
 -- turned 5,194 UNMAPPED_FIPS rows into successful loads.
 -- ---------------------------------------------------------------------
-DELETE FROM etl.reject_rows WHERE sourcesystem = 'NOAA';
+DELETE FROM etl.reject_rows  WHERE sourcesystem = 'NOAA';
+DELETE FROM etl.unattributed WHERE sourcesystem = 'NOAA';
 
 -- ---------------------------------------------------------------------
 -- STEP 1 -- event_type: auto-register labels missing from the seed.
@@ -249,12 +250,25 @@ ON CONFLICT (eventid) DO UPDATE SET
 -- ---------------------------------------------------------------------
 -- STEP 6 -- quarantine. Never silently dropped, never force-matched.
 --
+-- TWO TABLES, because these are failures at two different grains
+-- (migration 012). The test is simply: is the event in storm_event?
+--
+-- etl.reject_rows -- the event did NOT load. Absent from storm_event.
+--
 --   UNMAPPED_FIPS       the built code is not a county and no unambiguous
 --                       name match exists (PR 99xxx pseudo-zones, AK
 --                       zone-as-C rows with slash-joined multi-zone names)
 --   NAME_CODE_MISMATCH  the code resolves to a REAL county, but cz_name
 --                       names a different one, and the name is ambiguous
---   UNPARSEABLE_DAMAGE  a damage string outside the numeric+K/M/B shape
+--
+-- etl.unattributed -- the event DID load; one attribute is NULL.
+--
+--   UNPARSEABLE_DAMAGE  a damage string outside the numeric+K/M/B shape.
+--                       The event is in storm_event with its date, type
+--                       and narrative intact -- only the damage columns
+--                       are NULL, so attribute='damage'. Calling this a
+--                       "reject" claimed 50 events were missing that
+--                       were not: 48 of them are attributed to counties.
 -- ---------------------------------------------------------------------
 INSERT INTO etl.reject_rows (sourcesystem, sourcekey, reasoncode, rawpayload)
 SELECT 'NOAA', d.event_id::text,
@@ -265,8 +279,8 @@ JOIN raw.storm_events r ON r.event_id = d.event_id
 WHERE d.verdict IN ('unmapped','mismatch')
 ON CONFLICT (sourcesystem, sourcekey, reasoncode) DO NOTHING;
 
-INSERT INTO etl.reject_rows (sourcesystem, sourcekey, reasoncode, rawpayload)
-SELECT 'NOAA', r.event_id::text, 'UNPARSEABLE_DAMAGE', to_jsonb(r)
+INSERT INTO etl.unattributed (sourcesystem, sourcekey, attribute, reasoncode, rawpayload)
+SELECT 'NOAA', r.event_id::text, 'damage', 'UNPARSEABLE_DAMAGE', to_jsonb(r)
 FROM raw.storm_events r
 WHERE (btrim(COALESCE(r.damage_property,'')) <> ''
        AND btrim(r.damage_property) !~ '^[0-9]*\.?[0-9]+[KkMmBb]?$')
