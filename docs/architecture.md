@@ -9,28 +9,29 @@ The architecture below is the product of a layer-by-layer review. Its guiding pr
 ```mermaid
 flowchart TD
     subgraph SRC["Data Sources — batch, pull-based"]
-        NOAA["NOAA Storm Events<br/>1996+ · gzip CSV"]
-        FEMA["FEMA OpenFEMA<br/>paginated REST API"]
-        CENSUS["US Census<br/>county demographics"]
+        NOAA["NOAA Storm Events<br/>1996+ · 31 annual CSVs<br/>only the current year is reissued"]
+        FEMA["FEMA OpenFEMA<br/>3 files · each a FULL snapshot"]
+        CENSUS["US Census PEP<br/>11 files across vintages<br/>closed vintages never reissued"]
     end
 
     subgraph ING["Ingestion — schedule-initiated"]
         SCHED["EventBridge Scheduler (cron)"]
         INC["Incremental Lambda<br/>per source · idempotent on EVENT_ID"]
-        BACK["Backfill · one-shot Fargate/Glue<br/>human-initiated, in-cloud"]
+        BACK["Backfill · one-shot Fargate/Glue<br/>human-initiated, in-cloud<br/>NOAA + Census only — FEMA's<br/>full-snapshot pull IS its backfill"]
     end
 
     NOAA --> INC
     FEMA --> INC
     CENSUS --> INC
-    NOAA -. one-time .-> BACK
+    NOAA -. one-time backfill .-> BACK
+    CENSUS -. one-time backfill .-> BACK
     SCHED --> INC
 
     subgraph LAKE["S3 Data Lake"]
         RAW["RAW zone<br/>ingest-partitioned · immutable · gzip"]
-        CUR["CURATED zone — SOURCE OF TRUTH<br/>Parquet · year-partitioned · facts + aggregates"]
-        REJ["REJECTS zone<br/>row-level quarantine + reason codes"]
-        QUAR["QUARANTINE — file-level<br/>top-level prefix"]
+        CUR["CURATED zone — SOURCE OF TRUTH<br/>Parquet · year-partitioned<br/>NOAA events + zone→county bridge<br/>FEMA designations + $283.7bn obligations<br/>Census population · county×year rollups"]
+        REJ["REJECTS zone — ROW grain<br/>two sub-grains: did-not-load<br/>vs loaded-with-NULL-attribute"]
+        QUAR["QUARANTINE — FILE grain<br/>top-level prefix · file unreadable,<br/>so nothing reached RAW"]
     end
 
     INC --> RAW
@@ -40,15 +41,19 @@ flowchart TD
     RAW -->|"object-created event"| SF
 
     subgraph PROC["Processing — event-chained, orchestrated"]
-        SF["Step Functions orchestrator"]
-        ETL["Glue / Spark ETL — deterministic<br/>FIPS SCD crosswalk · parse K/M/B · zone filter<br/>dynamic partition overwrite"]
+        SF["Step Functions orchestrator<br/>owns retries, ordering, failure"]
+        DDL["Migration step<br/>schema + seeds, idempotent"]
+        ETL["AWS Glue job (Glue RUNS Spark —<br/>one service, not two) — deterministic<br/>FIPS SCD crosswalk · parse K/M/B<br/>zone→county BRIDGE · dyn. partition overwrite"]
         AGG["Aggregate stage · Spark<br/>independent facts joined at county×time grain"]
+        VER["Verify step — 143 assertions<br/>books must close or the run FAILS"]
     end
 
-    SF --> ETL
+    SF --> DDL
+    DDL --> ETL
     ETL --> AGG
     ETL -. bad rows .-> REJ
     AGG --> CUR
+    AGG --> VER
 
     CUR -->|"load stage"| DB
 
@@ -84,7 +89,9 @@ flowchart TD
 ```
                     ┌───────────────────────────────────────────┐
                     │   BATCH SOURCES (pull-based, scheduled)     │
-                    │   NOAA (1996+)    FEMA API    Census         │
+                    │   NOAA: 31 annual CSVs (current yr reissued)│
+                    │   FEMA: 3 files, each a FULL snapshot        │
+                    │   Census PEP: 11 files, closed vintages      │
                     └─────────────────────┬───────────────────────┘
                                           │
               EventBridge Scheduler (cron) ──── schedule-initiated
@@ -94,26 +101,39 @@ flowchart TD
    Incremental Lambda                              Backfill: one-shot
    (per source, idempotent                         Fargate/Glue job
     on EVENT_ID)                                   (human-initiated, in-cloud)
-          │                                                     │
+          │                                        NOAA + Census ONLY --
+          │                                        FEMA's full-snapshot
+          │                                        pull IS its backfill
           └───────────────────────┬─────────────────────────────┘
                                    ▼
                     ┌─────────────────────────────────┐
                     │  S3 RAW ZONE                     │
                     │  ingest-partitioned · immutable  │──▶ QUARANTINE
-                    │  gzip, verbatim                  │    (bad files,
-                    └───────────────┬─────────────────┘     top-level prefix)
-                                    │  object-created event
+                    │  gzip, verbatim                  │    (FILE grain:
+                    └───────────────┬─────────────────┘     unreadable file,
+                                    │                        nothing reached RAW,
+                                    │  object-created event   top-level prefix)
                                     ▼
               Step Functions (orchestrator) ──── event-chained
+                 owns retries, ordering, failure
                                     │
                                     ▼
                     ┌─────────────────────────────────┐
-                    │  GLUE / SPARK ETL (deterministic)│
+                    │  MIGRATION STEP                  │
+                    │  schema + seeds, idempotent      │
+                    └───────────────┬─────────────────┘
+                                    ▼
+                    ┌─────────────────────────────────┐
+                    │  AWS GLUE JOB (deterministic)    │
+                    │  Glue RUNS Spark -- ONE service, │
+                    │  not two. Glue = managed Spark   │
+                    │  + catalog + scheduling.         │
                     │  · FIPS SCD crosswalk            │
                     │  · parse K/M/B, NULL ≠ 0         │──▶ REJECTS zone
-                    │  · zone (cz_type) filter         │    (bad rows + reason)
-                    │  · dynamic partition overwrite   │
-                    └───────────────┬─────────────────┘
+                    │  · zone→county BRIDGE (1/N alloc)│    (ROW grain, two
+                    │  · dynamic partition overwrite   │     sub-grains: did-
+                    └───────────────┬─────────────────┘     not-load vs loaded-
+                                    │                        with-NULL-attribute)
                                     ▼
                     ┌─────────────────────────────────┐
                     │  AGGREGATE STAGE (Spark)         │
@@ -123,9 +143,18 @@ flowchart TD
                     └───────────────┬─────────────────┘
                                     ▼
                     ┌─────────────────────────────────┐
+                    │  VERIFY STEP -- 143 assertions   │
+                    │  the books must close, or the    │
+                    │  whole run FAILS (no silent      │
+                    │  publish of wrong numbers)       │
+                    └───────────────┬─────────────────┘
+                                    ▼
+                    ┌─────────────────────────────────┐
                     │  S3 CURATED ZONE — SOURCE OF     │
                     │  TRUTH · Parquet · year-part'd   │
-                    │  facts + precomputed aggregates  │
+                    │  NOAA events + zone→county bridge│
+                    │  FEMA desig. + $283.7bn obligat. │
+                    │  Census pop. · county×year rollup│
                     └───────────────┬─────────────────┘
                                     │  load stage
                                     ▼
@@ -158,21 +187,87 @@ flowchart TD
 
 ---
 
+## What is built vs. what is designed
+
+**Built and running:** everything from the sources through the curated facts and the serving
+Postgres, plus the read API and frontend — implemented locally as SQL under `db/`, driven by
+`db/rebuild.sh` against Postgres in Docker. 1.8M NOAA events, 5,214 FEMA disasters,
+$283.7bn in PA obligations, 96,610 Census rows, 143 passing assertions.
+
+**Designed, not deployed:** the AWS envelope — S3 zones, EventBridge, Lambda, Step Functions,
+Glue, CloudFront. The diagrams above are the target architecture.
+
+This distinction matters when describing the project: the *data engineering* is real and
+measurable; the *cloud topology* is a design with a defensible rationale per layer. Say which
+is which.
+
+---
+
+## `rebuild.sh` ↔ the cloud architecture
+
+`rebuild.sh` does **not** appear in the diagrams, and that is deliberate — it is not a
+component, it is the **local stand-in for the whole orchestration layer**. In the cloud its
+stages become separate Step Functions states. Nothing "runs rebuild.sh" in AWS.
+
+| `rebuild.sh` stage | becomes, in the cloud | why it splits out |
+| :-- | :-- | :-- |
+| `TRUNCATE` + `COPY` of `raw.*` | **Ingestion Lambda / backfill job → S3 RAW** | The file-to-landing-zone copy is the only part that touches the outside world. |
+| `migrations/000–012` | **Migration step** (one Step Functions state) | Schema changes must be ordered and idempotent, and must not re-run per data file. |
+| `seeds/001–005` | same migration step | Hand-curated rows with no source file; versioned with the schema, not the data. |
+| `load/*.sql` | **Glue job (Spark)** | The actual raw→curated transform. The one stage that scales with data volume. |
+| `load/rollup_01_county_year.sql` | **Aggregate stage (Spark)** | Separate because it reads *all* facts, so it cannot run per-file. |
+| `verify/*.sql` (143 assertions) | **Verify step — a gate, not a log** | On failure the state machine stops and nothing is published. Locally this is `rebuild.sh` exiting non-zero. |
+| the shell script's own sequencing | **Step Functions itself** | Ordering, retries and failure handling are exactly what the orchestrator replaces. |
+
+So the chain is: **EventBridge → Lambda → S3 RAW → (object-created) → Step Functions →
+migration step → Glue/Spark → aggregate → verify → load into Postgres.** `rebuild.sh` is the
+single-machine compression of the middle five boxes, and it exists so the pipeline is
+testable in seconds without any cloud account.
+
+> **The design constraint this imposes.** Every stage is a SQL file that is idempotent and
+> order-independent given its inputs, because that is what lets the same logic run as one
+> shell script locally *or* as seven orchestrated states remotely. The idempotency was not
+> written for the cloud — it was written because re-running the loader had to be safe — and
+> it is what makes the cloud version a deployment change rather than a rewrite.
+
+---
+
+## Backfill is per-source, because the sources differ
+
+The one-time backfill arrow touches **NOAA and Census, not FEMA.** That is a property of how
+each publisher ships data, not an oversight:
+
+| source | files | what a refresh reissues | needs a one-time backfill? |
+| :-- | --: | :-- | :-- |
+| **NOAA** | 31 annual CSVs | the current year, plus occasional corrections to old years | **Yes.** 31 files on first load vs ~1 per refresh. Per-object events for all 31 would be a thundering herd; one coordinated job is correct. |
+| **Census PEP** | 11 files across vintages | only the current vintage (`co-est2025-*`) | **Yes.** Closed vintages — `CO-99-10.txt` (1990s), `co-est00int-tot.csv` (2000s), the PR series — are **never republished**. They load once and are then historical. |
+| **FEMA** | 3 files | **the entire file, every time** | **No.** OpenFEMA republishes each file complete, so the loader is `TRUNCATE` + `COPY` and the first run and the thousandth are the same operation. Backfill ≡ incremental; a separate job would be duplicated code. |
+
+The general rule: **a source needs a distinct backfill path only when its history is
+immutable and arrives separately from its updates.** A publisher that hands you the whole
+dataset on every pull has no backfill problem — which is also why FEMA's loader is the
+simplest of the three.
+
+---
+
 ## Key decisions, by layer
 
 | Layer | Decision | Why (the one-line defense) |
 |---|---|---|
 | **1 · Ingestion** | Schedule-*initiated*, event-*chained*. Cron pulls; every stage after is triggered by an S3 object landing, orchestrated by Step Functions. | Sources are pull-based — there's no event to subscribe to — so the trigger is honestly a clock, but the pipeline downstream is genuinely event-driven and decoupled. |
-| **1 · Ingestion** | Split backfill (one-shot in-cloud bulk job) from incremental (Lambda). | Reprocessing decades via per-object events causes a thundering herd; backfill is one coordinated job, increments are one-file-one-run. |
+| **1 · Ingestion** | Split backfill (one-shot in-cloud bulk job) from incremental (Lambda) — for **NOAA and Census only**. | Reprocessing decades via per-object events causes a thundering herd; backfill is one coordinated job, increments are one-file-one-run. FEMA is exempt because OpenFEMA republishes every file complete, so its incremental pull already *is* a full reload. |
 | **1 · Ingestion** | Floor NOAA at **1996**; optionally quarantine legacy in an excluded partition. | 1996 is NOAA's own taxonomy-standardization boundary; mixing eras manufactures fake trends and corrupts the headline analytics. |
-| **1 · Ingestion** | Idempotent upsert on `EVENT_ID`. | NOAA reissues corrected files and backfill/incremental overlap; append-only would double-count damage. |
+| **1 · Ingestion** | Idempotent upsert on each source's natural key — NOAA `EVENT_ID`, FEMA `disasterNumber` (+ designated area), PA `gmProjectId`. | NOAA reissues corrected files and backfill/incremental overlap; append-only would double-count damage. Implemented as `ON CONFLICT … DO UPDATE` in the curated loaders, and as `TRUNCATE` + `COPY` in the raw layer where the source ships a full snapshot. |
 | **2 · Raw lake** | Partition raw by **ingest timestamp**, immutable/append-only; keep gzipped. | Raw is a replay ledger of "what the source sent, when"; event-date partitioning would let corrections overwrite the audit record. |
-| **2 · Raw lake** | Quarantine as a **top-level** prefix, not under `raw/`. | A reprocess glob over `raw/**` would re-ingest quarantined files forever — an infinite loop. |
+| **2 · Raw lake** | Quarantine as a **top-level** prefix, not under `raw/`. | A reprocess glob over `raw/**` would re-ingest quarantined files forever — an infinite loop. This is the *file*-grain quarantine: a truncated gzip or an HTML error page served instead of a CSV never enters RAW, because RAW's value is that replaying it reproduces the database. |
 | **2 · Raw lake** | Intelligent-Tiering / delayed Glacier, not immediate deep archive. | Raw's whole value is fast replay; deep-archiving it defeats the purpose. Catalog *curated*, never raw. |
 | **3 · ETL** | ETL is a **deterministic, idempotent, pure function** raw→curated. | It's what makes the replayable raw zone worth having; no wall-clock, no hidden state. |
+| **3 · ETL** | **Glue, which *is* Spark.** "Glue / Spark" in the diagrams is one service, not a choice between two: AWS Glue is managed serverless Spark plus a data catalog and job scheduling. Step Functions triggers the Glue job; Glue runs Spark inside it. | Nothing here needs a long-lived cluster, so EMR's control plane is pure cost. Writing the same PySpark against EMR later is a deployment change, not a rewrite. |
+| **3 · ETL** | **Quarantine at two grains: file and row** — and within rows, did-not-load vs loaded-with-a-NULL-attribute. | A file that isn't valid gzip cannot be dumped into RAW without poisoning every future replay, so the ingestion Lambda must judge *files*; only the ETL can judge *rows*. Collapsing the grains makes "it was rejected" ambiguous — see `etl.reject_rows` vs `etl.unattributed` in the database design. |
 | **3 · ETL** | FIPS via a **slowly-changing-dimension crosswalk**, not a zero-pad join. | FIPS codes change over time (CT planning regions, Oglala Lakota, VA independent cities); a naive join silently drops whole counties. |
 | **3 · ETL** | **No row-level NOAA↔FEMA join.** Independent facts, related only at county×time aggregate grain. | No key links a weather event to a federal declaration, and they're different grains; a declaration is an administrative act, not a function of physical severity. |
-| **3 · ETL** | Parse damage K/M/B → numeric, keep **NULL distinct from 0**; filter zone events and disclose the resulting bias. | `""`→`0` corrupts averages and per-capita; zone-coded event types (marine, winter, heat) bias the type distribution if excluded silently. |
+| **3 · ETL** | Parse damage K/M/B → numeric, keep **NULL distinct from 0**. | `""`→`0` corrupts averages and per-capita. |
+| **3 · ETL** | **Zone events are bridged, not excluded.** A `StormEventCounty` bridge with `1/N` allocation weights replaces the original "filter `cz_type='C'` and disclose the bias" plan. | Excluding them dropped ~40% of events, and the excluded types are not random (marine, winter, heat), so the bias was structural. Fanning them out instead would multiply national damage by the county count — the allocation column is what makes both safe. **Supersedes the original design.** |
 | **3 · ETL** | Coalesce to ~128MB–1GB files; dynamic partition overwrite; row rejects → `rejects/` with reason codes + alarm. | Avoids small-files penalty, makes single-year reprocessing safe, and surfaces upstream schema drift early. |
 | **4 · Store** | **Single store.** Dropped Athena; curated lake stays the **source of truth**, Postgres is a rebuildable projection. | At a few GB / tens of millions of rows, one Postgres serves API + analytics; Athena can be added later without touching the API contract. |
 | **4 · Store** | Load-bearing aggregates computed in **Spark → lake → Postgres**; cheap convenience views as MVs. | Keeps Postgres fully rebuildable and transformation logic in one place. |
@@ -187,10 +282,14 @@ flowchart TD
 These are baked into the curated **view layer** so that the API is correct *by construction* — they can't be gotten wrong by a hand-written query or a generated one:
 
 - County identity resolves through the **canonical FIPS crosswalk** (SCD), never raw FIPS.
-- County-level analytics include **only** `cz_type = 'C'` events; zone events are excluded and the bias is disclosed.
+- **A resolving code is necessary but not sufficient.** Every county attribution requires the code *and* a corroborating name. FEMA's `county = 'Statewide'` rows carry a real, resolvable county code — the applicant state agency's address, i.e. the capital — and trusting it would put **$142bn, about half of all PA money, onto ~20 capital counties** with every foreign key passing. 112,689 rows, caught by name corroboration.
+- Zone-coded events reach counties through the **`StormEventCounty` bridge** with explicit `1/N` allocation weights, **not** by fan-out and **not** by exclusion. 596,514 of 729,555 zone events are attributed; allocations sum to exactly `1.0` per event, so national damage totals are conserved rather than multiplied by the county count.
+- **Marine events are out of scope, not failures.** 51,373 events over open water can never have a county; carried by a `GENERATED` column (`StormEvent.IsMarine`), counted by predicate, never quarantined.
+- **Derived values are `GENERATED`, not loaded** (`IsMarine`, `FemaAreaDesignation.AreaKind`). A value that is a function of its own row is computed by the database, so a future writer cannot store a value that contradicts the row. Postgres rejects the write.
 - Damage **NULL ≠ 0** — unknown and known-zero are distinct.
 - Per-capita joins population on the **matching event year**, never a single fixed year.
 - NOAA and FEMA relate **only at county × time-window aggregate grain**, never row-to-row.
+- **The books must close.** `attributed + unattributed + out-of-scope = loaded`, unaccounted `= 0`; and for money, raw = county-scoped + state-scoped + quarantined to **$0.00**. Asserted, not assumed — a run that cannot balance fails rather than publishing.
 
 ---
 
