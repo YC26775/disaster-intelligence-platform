@@ -288,6 +288,34 @@ WHERE (btrim(COALESCE(r.damage_property,'')) <> ''
        AND btrim(r.damage_crops)    !~ '^[0-9]*\.?[0-9]+[KkMmBb]?$')
 ON CONFLICT (sourcesystem, sourcekey, reasoncode) DO NOTHING;
 
+-- ---------------------------------------------------------------------
+-- NOT HANDLED HERE, DELIBERATELY -- withdrawn events.
+--
+-- NOAA reissues a year file under a later cYYYYMMDD stamp, and a reissue
+-- could in principle WITHDRAW an event (reclassified, merged, or found
+-- spurious). raw.storm_events would drop it -- rebuild.sh does
+-- DELETE FROM raw.storm_events WHERE year = $yr before each COPY -- but
+-- STEP 5 would not, because ON CONFLICT (eventid) DO UPDATE only visits
+-- eventids present in the incoming file. The stale curated row would
+-- survive as an orphan with no raw backing.
+--
+-- An anti-join delete here would close that. It is NOT added, on purpose:
+-- there is no evidence NOAA actually does this. The archive ships one
+-- file per year, so there is no second vintage of a year to diff against,
+-- and the orphan count measures 0. Writing a fix for an unobserved
+-- failure buys nothing and has to be reasoned about forever after.
+--
+-- Instead the condition is MEASURED: verify/noaa.sql test 1d asserts
+-- curated_events_not_in_raw = 0 on every run. If NOAA ever withdraws an
+-- event, that test fails loudly and the decision gets made with evidence
+-- in hand. Detect first; fix when the problem is real.
+--
+-- Note the ADJACENT case, which IS already covered: a reissue that
+-- changes an event's cz_name/cz_fips so the verdict flips to 'unmapped'
+-- leaves a stale curated row that an anti-join would NOT catch either,
+-- since the event is still in raw. Verify test 1b catches that one.
+-- ---------------------------------------------------------------------
+
 COMMIT;
 
 ANALYZE storm_event;

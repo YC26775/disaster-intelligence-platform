@@ -39,7 +39,7 @@ It stops with a clear message if the container is not running, the database does
 or a source file is missing. Success looks like:
 
 ```
-Done. 127 assertions PASS, 0 failures, 0 errors.
+Done. 144 assertions PASS, 0 failures, 0 errors.
 ```
 
 `rebuild.sh` greps the verify output itself and **exits non-zero** on any `FAIL` row or SQL

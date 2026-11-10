@@ -28,7 +28,7 @@ flowchart TD
     SCHED --> INC
 
     subgraph LAKE["S3 Data Lake"]
-        RAW["RAW zone<br/>ingest-partitioned · immutable · gzip"]
+        RAW["RAW zone — FILES, not rows<br/>ingest-partitioned · immutable · gzip<br/>every vintage kept forever: this is<br/>the only thing that makes replay possible"]
         CUR["CURATED zone — SOURCE OF TRUTH<br/>Parquet · year-partitioned<br/>NOAA events + zone→county bridge<br/>FEMA designations + $283.7bn obligations<br/>Census population · county×year rollups"]
         REJ["REJECTS zone — ROW grain<br/>two sub-grains: did-not-load<br/>vs loaded-with-NULL-attribute"]
         QUAR["QUARANTINE — FILE grain<br/>top-level prefix · file unreadable,<br/>so nothing reached RAW"]
@@ -45,7 +45,7 @@ flowchart TD
         DDL["Migration step<br/>schema + seeds, idempotent"]
         ETL["AWS Glue job (Glue RUNS Spark —<br/>one service, not two) — deterministic<br/>FIPS SCD crosswalk · parse K/M/B<br/>zone→county BRIDGE · dyn. partition overwrite"]
         AGG["Aggregate stage · Spark<br/>independent facts joined at county×time grain"]
-        VER["Verify step — 143 assertions<br/>books must close or the run FAILS"]
+        VER["Verify step — 144 assertions<br/>books must close or the run FAILS"]
     end
 
     SF --> DDL
@@ -56,9 +56,11 @@ flowchart TD
     AGG --> VER
 
     CUR -->|"load stage"| DB
+    REJ -->|"load stage"| ETLS
 
-    subgraph SERVE["Serving store"]
-        DB[("Serving DB — Postgres<br/>Aurora Sv2 + Data API (recommended)<br/>or RDS + reserved-concurrency cap<br/>rebuildable projection of the lake")]
+    subgraph SERVE["Serving store — Postgres · rebuildable projection of the lake"]
+        DB[("public.* — CURATED, query-serving<br/>storm_event · storm_event_county<br/>femadisaster · femadisastercost<br/>countydemographic · county_year_summary<br/>Aurora Sv2 + Data API (rec.) or RDS")]
+        ETLS[("etl.* — QUARANTINE, ROW grain<br/>reject_rows · unattributed<br/>exposed through /meta, so the<br/>failure counts are part of the API")]
         ROLE{{"read-only role on view layer<br/>statement_timeout · SELECT-only"}}
     end
 
@@ -74,6 +76,7 @@ flowchart TD
     CF --> GW
     GW --> LAM
     LAM --> DB
+    LAM --> ETLS
 
 
     CLIENT --> GW
@@ -143,7 +146,7 @@ flowchart TD
                     └───────────────┬─────────────────┘
                                     ▼
                     ┌─────────────────────────────────┐
-                    │  VERIFY STEP -- 143 assertions   │
+                    │  VERIFY STEP -- 144 assertions   │
                     │  the books must close, or the    │
                     │  whole run FAILS (no silent      │
                     │  publish of wrong numbers)       │
@@ -192,7 +195,7 @@ flowchart TD
 **Built and running:** everything from the sources through the curated facts and the serving
 Postgres, plus the read API and frontend — implemented locally as SQL under `db/`, driven by
 `db/rebuild.sh` against Postgres in Docker. 1.8M NOAA events, 5,214 FEMA disasters,
-$283.7bn in PA obligations, 96,610 Census rows, 143 passing assertions.
+$283.7bn in PA obligations, 96,610 Census rows, 144 passing assertions.
 
 **Designed, not deployed:** the AWS envelope — S3 zones, EventBridge, Lambda, Step Functions,
 Glue, CloudFront. The diagrams above are the target architecture.
@@ -200,6 +203,146 @@ Glue, CloudFront. The diagrams above are the target architecture.
 This distinction matters when describing the project: the *data engineering* is real and
 measurable; the *cloud topology* is a design with a defensible rationale per layer. Say which
 is which.
+
+---
+
+## Inside the database — the three schemas
+
+"Raw" names two different things, and the collision causes real confusion, so be explicit
+about which one is meant:
+
+| | **S3 RAW zone** | **`raw.*` landing schema** |
+| :-- | :-- | :-- |
+| holds | the source **files** | typed **rows** |
+| vintages | **all of them, forever** | the current best only |
+| grows | unbounded | stays ~1.8M |
+| time axis | ingest date | none |
+| job | the time machine (replay) | give SQL something to read |
+
+The landing schema is not redundant with the lake. It earns its place three ways: it is the
+**type boundary** (in a CSV, `damage_property` is still the string `"2.5K"`); it is the
+**duplicate detector** (`event_id` carries a unique index, so a reissued file containing a
+row twice fails loudly instead of silently double-counting); and it is the **denominator**
+every reconciliation is measured against — `raw = curated + reject_rows` has nothing to
+compare to without it.
+
+In the cloud diagram above the `raw.*` role is played by the RAW zone read directly by the
+Glue job, which is why the serving Postgres there holds only `public.*` and `etl.*`. The
+diagram below is what `rebuild.sh` actually builds, on one machine, in one database.
+
+```mermaid
+flowchart LR
+    subgraph FILES["Source files"]
+        F1["StormEvents_details_dYYYY_cYYYYMMDD.csv<br/>31 years · a year is REISSUED under<br/>a later c-stamp, old file kept"]
+        F2["FEMA · 3 CSVs, each a FULL snapshot"]
+        F3["Census PEP · 11 files, 5 vintages"]
+        F4["bpNNDDYY.dbx · NWS zone↔county"]
+    end
+
+    subgraph LAND["raw.* — LANDING schema · typed, nothing cleaned"]
+        R1["raw.storm_events<br/>UNIQUE event_id · idx year<br/>DELETE WHERE year=$yr, then COPY<br/>= dynamic partition overwrite"]
+        R2["raw.fema_declarations<br/>raw.fema_disaster_summaries<br/>raw.fema_pa_projects<br/>TRUNCATE + COPY — full snapshots"]
+        R3["raw.nws_zone_county"]
+        R4["staging_* · UNLOGGED<br/>Census only · dropped after load"]
+    end
+
+    subgraph PUB["public.* — CURATED schema"]
+        P1["storm_event<br/>ON CONFLICT (eventid) DO UPDATE"]
+        P2["storm_event_county — BRIDGE<br/>allocation sums to 1.0 per event<br/>CASCADEs from storm_event"]
+        P3["femadisaster · femadisastercost<br/>femacountydesignation · femaareadesignation"]
+        P4["county · state · countydemographic"]
+        P5["county_year_summary<br/>rollup at county×year grain"]
+    end
+
+    subgraph QUAR["etl.* — QUARANTINE schema · two grains"]
+        Q1["etl.reject_rows<br/>did NOT load · absent from public"]
+        Q2["etl.unattributed<br/>DID load · one attribute NULL"]
+    end
+
+    F1 --> R1
+    F2 --> R2
+    F3 --> R4
+    F4 --> R3
+
+    R1 ==>|"noaa_01_facts.sql"| P1
+    R1 -. "UNMAPPED_FIPS<br/>NAME_CODE_MISMATCH" .-> Q1
+    R1 -. "UNPARSEABLE_DAMAGE" .-> Q2
+    P1 ==>|"noaa_02_zone_bridge.sql"| P2
+    R3 --> P2
+    P1 -. "ZONE_UNMAPPED<br/>ZONE_NAME_MISMATCH" .-> Q2
+    R2 ==>|"fema_01/03"| P3
+    R2 -. parse failures .-> Q1
+    R4 ==>|"census_01..03b"| P4
+    P2 --> P5
+    P3 --> P5
+    P4 --> P5
+
+    INV>"MEASURED, not enforced:<br/>storm_event ⊆ raw.storm_events<br/>verify test 1d · 0 orphans, every run"]
+    R1 --- INV
+    P1 --- INV
+```
+
+Three things in that picture are worth saying out loud:
+
+- **The bridge is fed from `public.storm_event`, not from raw.** `noaa_02_zone_bridge.sql`
+  reads the already-curated events, which is why a county allocation can never exist for an
+  event that failed to load.
+- **The two quarantine tables sit at different grains**, and the arrows show it: a failure
+  routed from `raw.storm_events` means the row never became an event, while one routed from
+  `public.storm_event` means the event exists and is missing a facet.
+- **`storm_event` and `raw.storm_events` must agree exactly on `eventid`.** Not approximately,
+  and not "the totals add up" — set equality. The next section is about why that needs
+  enforcing rather than assuming.
+
+---
+
+## Deletes: the direction an upsert cannot express
+
+A NOAA year reissue brings three change types in one file: inserts, updates, and **deletes** —
+an event could be withdrawn after being reclassified, merged into another episode, or found
+spurious. `ON CONFLICT (eventid) DO UPDATE` handles the first two and **silently ignores the
+third**, because it only ever visits eventids present in the incoming file. Two out of three,
+no error, no warning.
+
+So the layers do not all behave the same way:
+
+| layer | mechanism | a withdrawn event would be |
+| :-- | :-- | :-- |
+| `raw.storm_events` | `DELETE WHERE year = $yr` + `COPY` | **gone** ✅ |
+| `storm_event_county` | `DELETE WHERE allocationmethod='equal'` + rebuild | **gone** ✅ (rebuilt wholesale) |
+| `storm_event` | upsert only | **left behind** ❌ |
+
+An orphan in `storm_event` has no raw backing and is invisible to a totals check, because
+`raw = curated + reject_rows` compares **counts** — one withdrawn row left behind is masked by
+one newly loaded row while the rows themselves are wrong.
+
+**The decision: measure it, do not fix it yet.** The fix is an anti-join delete, about two
+lines. It is deliberately **not** in the loader, because there is no evidence the problem
+exists. The archive ships one file per year, so there is no second vintage of a year to diff
+against, and the orphan count measures **0**. Writing a fix for an unobserved failure buys
+nothing and has to be reasoned about forever afterwards. So `verify/noaa.sql` **test 1d**
+measures `curated_events_not_in_raw` on every run instead. If NOAA ever does withdraw an
+event, that test fails loudly and the fix gets written with evidence in hand. Detect first;
+fix when the problem is real.
+
+**The adjacent case, which IS already covered.** A reissue is far more likely to *change* an
+event than to withdraw it — and if it changes `cz_name` or `cz_fips` enough that the loader's
+verdict flips to `unmapped`, the event stays in `raw.storm_events` while the stale curated row
+survives and the event *also* lands in `etl.reject_rows`. An anti-join delete would not catch
+that either, since the event is still in raw. **Verify test 1b** does: it asserts that nothing
+in `reject_rows` is present in `storm_event`, and it fails the build. Measured directly —
+injecting that exact state produces `rejected_yet_loaded = 1 | FAIL`.
+
+So the honest summary of this layer: the likely reissue failure is **caught**, the unlikely one
+is **measured**, and neither is auto-repaired.
+
+**One thing found while deciding this, worth keeping.** A year-scoped delete — restrict the
+cleanup to the years just refreshed — cannot be written correctly, and the reason is a genuine
+data defect: `raw.year` is the year of the **file**, not of the event. Eight events dated
+January 1996 ship inside the **1997** file (eventids 5585735–5586840, `begin_yearmonth`
+199601), so "years present in raw" and "years present in curated" are not the same set of
+rows. Any future fix here has to be unscoped, and an unscoped delete is only safe when raw is
+**complete** — which is a precondition worth asserting at the time, not assuming.
 
 ---
 
@@ -216,7 +359,7 @@ stages become separate Step Functions states. Nothing "runs rebuild.sh" in AWS.
 | `seeds/001–005` | same migration step | Hand-curated rows with no source file; versioned with the schema, not the data. |
 | `load/*.sql` | **Glue job (Spark)** | The actual raw→curated transform. The one stage that scales with data volume. |
 | `load/rollup_01_county_year.sql` | **Aggregate stage (Spark)** | Separate because it reads *all* facts, so it cannot run per-file. |
-| `verify/*.sql` (143 assertions) | **Verify step — a gate, not a log** | On failure the state machine stops and nothing is published. Locally this is `rebuild.sh` exiting non-zero. |
+| `verify/*.sql` (144 assertions) | **Verify step — a gate, not a log** | On failure the state machine stops and nothing is published. Locally this is `rebuild.sh` exiting non-zero. |
 | the shell script's own sequencing | **Step Functions itself** | Ordering, retries and failure handling are exactly what the orchestrator replaces. |
 
 So the chain is: **EventBridge → Lambda → S3 RAW → (object-created) → Step Functions →
@@ -289,6 +432,7 @@ These are baked into the curated **view layer** so that the API is correct *by c
 - Damage **NULL ≠ 0** — unknown and known-zero are distinct.
 - Per-capita joins population on the **matching event year**, never a single fixed year.
 - NOAA and FEMA relate **only at county × time-window aggregate grain**, never row-to-row.
+- **A load is three change types, and only two are handled.** An upsert expresses inserts and updates; a NOAA year reissue could also **withdraw** an event, which `ON CONFLICT` would never visit because it only touches keys present in the file. Nothing in the loader deletes the resulting orphan — deliberately, since there is no evidence NOAA does this. Instead verify **test 1d** *measures* it (`curated_events_not_in_raw`, 0 every run), because a totals check cannot see one withdrawn row masked by one newly loaded one. The fix is ~2 lines and gets written if that test ever fails.
 - **The books must close.** `attributed + unattributed + out-of-scope = loaded`, unaccounted `= 0`; and for money, raw = county-scoped + state-scoped + quarantined to **$0.00**. Asserted, not assumed — a run that cannot balance fails rather than publishing.
 
 ---

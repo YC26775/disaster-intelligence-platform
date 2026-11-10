@@ -47,6 +47,28 @@ SELECT (SELECT count(*) FROM etl.unattributed WHERE sourcesystem='NOAA') AS unat
                                       WHERE e.eventid::text = u.sourcekey)) = 0
             THEN 'PASS' ELSE 'FAIL' END AS result;
 
+\echo '=== 1d. DETECTOR -- no curated event without a raw row (withdrawals) ==='
+-- The direction test 1 cannot see. Test 1 compares TOTALS, so a withdrawn
+-- event left behind in storm_event would be masked by any newly loaded
+-- event -- the counts still add up while the rows are wrong.
+--
+-- A NOAA year reissue could in principle WITHDRAW an event. raw.storm_events
+-- would lose it (rebuild.sh deletes the year before COPY) but the upsert in
+-- noaa_01_facts.sql STEP 5 only visits eventids present in the file, so the
+-- stale curated row would survive as an orphan.
+--
+-- This is a DETECTOR, not a regression test: nothing in the loader deletes
+-- orphans, by deliberate choice (see the note at the end of
+-- noaa_01_facts.sql). There is no evidence NOAA withdraws events -- the
+-- archive ships one file per year, so there is no second vintage to diff --
+-- and this has measured 0 since it was written. If it ever FAILS, the
+-- problem is real, and THEN the anti-join delete is worth adding. Until
+-- then this is the cheapest honest answer: measure it, do not assume it.
+SELECT count(*) AS curated_events_not_in_raw,
+       CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS result
+FROM storm_event e
+WHERE NOT EXISTS (SELECT 1 FROM raw.storm_events r WHERE r.event_id = e.eventid);
+
 \echo '=== 2. GUARDRAIL -- zone/marine events carry NO county ==='
 SELECT count(*) AS noncounty_rows_with_fips,
        CASE WHEN count(*)=0 THEN 'PASS' ELSE 'FAIL' END AS result
