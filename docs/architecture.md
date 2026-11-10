@@ -16,15 +16,15 @@ flowchart TD
 
     subgraph ING["Ingestion — schedule-initiated"]
         SCHED["EventBridge Scheduler (cron)"]
-        INC["Incremental Lambda<br/>per source · idempotent on EVENT_ID"]
-        BACK["Backfill · one-shot Fargate/Glue<br/>human-initiated, in-cloud<br/>NOAA + Census only — FEMA's<br/>full-snapshot pull IS its backfill"]
+        INC["Incremental Lambda<br/>per source · idempotent on EVENT_ID<br/>also carries RESTATEMENTS — a reissued<br/>year file is just another file"]
+        BACK["Backfill · one-shot Fargate/Glue<br/>human-initiated, in-cloud<br/>fills the INITIAL GAP only, 31+11 files<br/>NOAA + Census — FEMA's full-snapshot<br/>pull IS its backfill, so no arrow"]
     end
 
     NOAA --> INC
     FEMA --> INC
     CENSUS --> INC
-    NOAA -. one-time backfill .-> BACK
-    CENSUS -. one-time backfill .-> BACK
+    NOAA -. "initial backfill<br/>(31 files, once)" .-> BACK
+    CENSUS -. "initial backfill<br/>(11 files, once)" .-> BACK
     SCHED --> INC
 
     subgraph LAKE["S3 Data Lake"]
@@ -372,24 +372,6 @@ testable in seconds without any cloud account.
 > shell script locally *or* as seven orchestrated states remotely. The idempotency was not
 > written for the cloud — it was written because re-running the loader had to be safe — and
 > it is what makes the cloud version a deployment change rather than a rewrite.
-
----
-
-## Backfill is per-source, because the sources differ
-
-The one-time backfill arrow touches **NOAA and Census, not FEMA.** That is a property of how
-each publisher ships data, not an oversight:
-
-| source | files | what a refresh reissues | needs a one-time backfill? |
-| :-- | --: | :-- | :-- |
-| **NOAA** | 31 annual CSVs | the current year, plus occasional corrections to old years | **Yes.** 31 files on first load vs ~1 per refresh. Per-object events for all 31 would be a thundering herd; one coordinated job is correct. |
-| **Census PEP** | 11 files across vintages | only the current vintage (`co-est2025-*`) | **Yes.** Closed vintages — `CO-99-10.txt` (1990s), `co-est00int-tot.csv` (2000s), the PR series — are **never republished**. They load once and are then historical. |
-| **FEMA** | 3 files | **the entire file, every time** | **No.** OpenFEMA republishes each file complete, so the loader is `TRUNCATE` + `COPY` and the first run and the thousandth are the same operation. Backfill ≡ incremental; a separate job would be duplicated code. |
-
-The general rule: **a source needs a distinct backfill path only when its history is
-immutable and arrives separately from its updates.** A publisher that hands you the whole
-dataset on every pull has no backfill problem — which is also why FEMA's loader is the
-simplest of the three.
 
 ---
 
