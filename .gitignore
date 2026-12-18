@@ -41,3 +41,25 @@ frontend/tsconfig.tsbuildinfo
 
 # Personal notes & documentation
 notes/
+
+# Terraform
+.terraform/
+# .terraform.lock.hcl is COMMITTED on purpose -- it pins provider
+# hashes so CI and a laptop resolve the identical provider build.
+*.tfvars
+!*.tfvars.example
+backend.hcl
+crash.log
+crash.*.log
+# Root-stack state lives in S3. The BOOTSTRAP stack's state is local and
+# IS committed on purpose -- it holds only a bucket name and an account
+# id, and without it the state bucket has no owner in Terraform.
+terraform.tfstate
+terraform.tfstate.*
+!infrastructure/bootstrap/terraform.tfstate
+
+# Saved Terraform plans and build artifacts. A plan file embeds resource
+# attributes from state, so it never belongs in the repo.
+tfplan
+*.tfplan
+infrastructure/.build/

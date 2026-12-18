@@ -1,0 +1,147 @@
+# =====================================================================
+# Serving database — RDS Postgres.
+#
+# This is a REBUILDABLE PROJECTION, not a system of record. The source of
+# truth is the government files plus the SQL in db/, and `db/rebuild.sh`
+# reconstructs the whole thing and proves it with 144 assertions. Several
+# decisions below only make sense in that light: no deletion protection,
+# no final snapshot, single-AZ. Losing this instance costs a rebuild, not
+# data.
+#
+# NETWORKING — the deliberate deviation from best practice.
+# The textbook layout is private subnets + Lambda in the VPC + VPC
+# endpoints. That requires a NAT Gateway at ~$32/mo, which is MORE THAN
+# TWICE the cost of the database it would be protecting, on a project
+# with a $20/mo ceiling. So: public endpoint, locked to one source IP,
+# SSL forced at the server. In production this would be private subnets
+# and the API would reach it from inside the VPC.
+# =====================================================================
+
+# The default VPC. Using it rather than building one is the same call as
+# above: a hand-rolled VPC here would add NAT/IGW/route-table surface for
+# no gain, because the only thing in it is this database.
+data "aws_vpc" "default" {
+  default = true
+}
+
+data "aws_subnets" "default" {
+  filter {
+    name   = "vpc-id"
+    values = [data.aws_vpc.default.id]
+  }
+}
+
+resource "aws_db_subnet_group" "main" {
+  name        = "${var.project}-db"
+  description = "Default-VPC subnets for the ${var.project} serving database."
+  subnet_ids  = data.aws_subnets.default.ids
+}
+
+# --- network access ---------------------------------------------------
+resource "aws_security_group" "db" {
+  name        = "${var.project}-db"
+  description = "Postgres 5432, one source address only."
+  vpc_id      = data.aws_vpc.default.id
+}
+
+# Separate rule resources rather than inline blocks: inline ingress/egress
+# inside aws_security_group fights with anything that edits the group out
+# of band, and Terraform then reverts it on every apply.
+resource "aws_vpc_security_group_ingress_rule" "db_from_me" {
+  security_group_id = aws_security_group.db.id
+  # EC2 restricts this string to a-zA-Z0-9._-:/()#,@[]+=&;{}!$* -- no apostrophes.
+  description = "Postgres 5432 from the allowed operator address"
+  cidr_ipv4   = var.db_allowed_cidr
+  from_port   = 5432
+  to_port     = 5432
+  ip_protocol = "tcp"
+}
+
+# No egress rule at all. Terraform's aws_security_group defaults to NO
+# egress when none is declared, and a database that initiates nothing
+# outbound needs none. (This is the opposite of the console default.)
+
+# --- engine configuration ---------------------------------------------
+resource "aws_db_parameter_group" "main" {
+  name        = "${var.project}-pg16"
+  family      = "postgres16"
+  description = "Force TLS and log slow queries."
+
+  # NOT optional with a public endpoint. Without this a client can
+  # negotiate an unencrypted connection and the password crosses the
+  # internet in the clear. `sslmode=require` on the client is the client
+  # PROMISING to use TLS; this is the server REFUSING anything else.
+  # apply_method is explicit because rds.force_ssl is a STATIC parameter:
+  # RDS can only adopt it at a reboot and reports it back as
+  # "pending-reboot". Terraform defaults the field to "immediate", so
+  # leaving it off produces a diff on every single plan, forever.
+  parameter {
+    name         = "rds.force_ssl"
+    value        = "1"
+    apply_method = "pending-reboot"
+  }
+
+  # Anything over 1s gets logged. The API's own target is p95 < 500ms, so
+  # a query past a second is a bug worth seeing in CloudWatch.
+  parameter {
+    name  = "log_min_duration_statement"
+    value = "1000"
+  }
+}
+
+# --- the instance -----------------------------------------------------
+resource "aws_db_instance" "main" {
+  identifier = "${var.project}-pg"
+
+  engine         = "postgres"
+  engine_version = var.db_engine_version
+  instance_class = var.db_instance_class
+
+  # gp3 at the 20 GB floor. Not gp2: gp3 is cheaper per GB and its
+  # baseline IOPS do not scale with volume size, so a small volume is not
+  # also a slow one.
+  storage_type          = "gp3"
+  allocated_storage     = var.db_allocated_storage
+  max_allocated_storage = 0 # no autoscaling -- storage that grows silently is a bill that grows silently
+  storage_encrypted     = true
+
+  db_name  = var.db_name
+  username = var.db_username
+  password = random_password.db.result
+
+  db_subnet_group_name   = aws_db_subnet_group.main.name
+  vpc_security_group_ids = [aws_security_group.db.id]
+  parameter_group_name   = aws_db_parameter_group.main.name
+  publicly_accessible    = true # see the networking note at the top
+  port                   = 5432
+
+  multi_az = false # a portfolio demo does not need an AZ failover at 2x the price
+
+  # Backup storage up to the allocated volume size is free, so on a PAID
+  # account this would be 7 days of PITR for $0. It is 1 because this
+  # account is on the AWS FREE PLAN, which rejects more with
+  # FreeTierRestrictionError. Raise it after upgrading to the Paid plan.
+  backup_retention_period    = var.db_backup_retention_days
+  backup_window              = "07:00-08:00" # ~1-2am US Central, before the maintenance window
+  maintenance_window         = "Mon:08:00-Mon:09:00"
+  auto_minor_version_upgrade = true
+
+  # Both false BECAUSE the database is rebuildable. A final snapshot of a
+  # projection protects nothing the repo does not already hold, and
+  # deletion protection would make `terraform destroy` -- the main cost
+  # lever on a credit-funded account -- fail.
+  skip_final_snapshot = true
+  deletion_protection = false
+
+  # Changes land now rather than waiting for the maintenance window. On a
+  # live production database this would be false.
+  apply_immediately = true
+
+  # Enhanced monitoring and Performance Insights both bill beyond their
+  # free tiers and neither is useful before there is traffic. Add them in
+  # step 8 if the CloudWatch basics are not enough.
+  monitoring_interval          = 0
+  performance_insights_enabled = false
+
+  tags = { Name = "${var.project}-serving-db" }
+}

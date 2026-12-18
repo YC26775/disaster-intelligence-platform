@@ -1,0 +1,145 @@
+variable "project" {
+  description = "Tag + name prefix for every resource."
+  type        = string
+  default     = "dip"
+}
+
+variable "region" {
+  description = "AWS region."
+  type        = string
+  default     = "us-east-1"
+}
+
+variable "profile" {
+  description = "Local AWS CLI profile name."
+  type        = string
+  default     = "dip"
+}
+
+variable "alert_email" {
+  description = "Where budget alerts go. Required -- a budget nobody is told about is decoration."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.alert_email))
+    error_message = "alert_email must be a single valid email address."
+  }
+}
+
+variable "monthly_budget_usd" {
+  description = "Gross monthly spend ceiling, before credits are applied."
+  type        = number
+  default     = 20
+}
+
+# --- database --------------------------------------------------------
+
+variable "db_allowed_cidr" {
+  description = <<-DESC
+    The ONE CIDR allowed to reach Postgres on 5432. A home ISP address is
+    dynamic -- when it changes, connections hang (a dropped packet, not a
+    refusal) and this value has to be updated. `curl https://checkip.amazonaws.com`
+    gives the current one.
+  DESC
+  type        = string
+
+  validation {
+    condition     = can(cidrnetmask(var.db_allowed_cidr))
+    error_message = "db_allowed_cidr must be valid CIDR notation, e.g. 203.0.113.4/32."
+  }
+}
+
+variable "db_instance_class" {
+  description = "RDS instance class. t4g.micro is ~$12/mo on-demand and the floor for Graviton Postgres."
+  type        = string
+  default     = "db.t4g.micro"
+}
+
+variable "db_engine_version" {
+  description = "Postgres major.minor. 16.x matches the postgres:16 image in docker-compose.yml."
+  type        = string
+  default     = "16.16"
+}
+
+variable "db_allocated_storage" {
+  description = "GB. 20 is the gp3 minimum; the serving layer measures ~2.1 GB."
+  type        = number
+  default     = 20
+}
+
+variable "db_name" {
+  description = "Initial database name. Matches the local `disaster` database."
+  type        = string
+  default     = "disaster"
+}
+
+variable "db_username" {
+  description = "Master username. Not `postgres` -- that is the first name any scanner tries against a public endpoint."
+  type        = string
+  default     = "dipadmin"
+}
+
+variable "db_backup_retention_days" {
+  description = <<-DESC
+    Days of automated backups / PITR. Backup storage up to the allocated
+    volume size is free and this database is ~2 GB, so 7 days costs $0.
+
+    It was 1 on the account's first apply: the AWS Free plan rejects
+    anything higher with FreeTierRestrictionError. Raised to 7 once the
+    account was upgraded to the Paid plan (2026-12-15). If a future apply
+    fails on this value, the account is back on a restricted plan.
+  DESC
+  type        = number
+  default     = 7
+}
+
+# --- api -------------------------------------------------------------
+
+variable "api_image_tag" {
+  description = <<-DESC
+    Tag of the container image in ECR that the function runs. Changing
+    this is what deploys new code: Lambda resolves the tag to a digest at
+    update time, so re-pushing the SAME tag does NOT redeploy. Use a
+    content-addressed tag (a git SHA) rather than `latest` for anything
+    you need to roll back.
+  DESC
+  type        = string
+  default     = "latest"
+}
+
+variable "api_cors_origins" {
+  description = <<-DESC
+    Origins allowed to call the API directly. Only needed while the
+    frontend and the API are on different origins -- once CloudFront
+    serves both (step 5), the browser makes same-origin requests and
+    this can be emptied.
+  DESC
+  type        = list(string)
+  default     = ["http://localhost:5173"]
+}
+
+
+# --- pipeline --------------------------------------------------------
+
+variable "pipeline_image_tag" {
+  description = "Tag of the dip-pipeline image the rebuild task runs. Set by scripts/deploy-pipeline.sh."
+  type        = string
+  default     = "latest"
+}
+
+variable "pipeline_cpu" {
+  description = <<-DESC
+    Fargate CPU units for the rebuild task. The work is mostly waiting on
+    Postgres, with gunzip of 31 NOAA files the only real local load, so
+    1 vCPU is ample; the cost of a monthly half-hour run is about a cent
+    either way.
+  DESC
+  type        = number
+  default     = 1024
+}
+
+variable "pipeline_memory" {
+  description = "Fargate memory (MiB). Must pair with pipeline_cpu per Fargate's allowed combinations."
+  type        = number
+  default     = 2048
+}
