@@ -1,7 +1,11 @@
-fastapi==0.115.6
+# Local development. The runtime set is shared with the Lambda image so the
+# two cannot drift -- a version pinned here but not there is exactly how
+# "works locally, 500s in Lambda" happens.
+-r requirements-lambda.txt
+
+# Local server. Lambda does not use it: Mangum is the ASGI adapter there.
 uvicorn[standard]==0.34.0
-psycopg[binary,pool]==3.2.3
-pydantic==2.10.4
-pydantic-settings==2.7.0
+
+# Tests.
 pytest==8.3.4
 httpx==0.28.1
