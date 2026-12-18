@@ -1,0 +1,53 @@
+# =====================================================================
+# The batch pipeline, as a container.
+#
+# It runs db/rebuild.sh -- THE SAME SCRIPT AND THE SAME SQL the laptop
+# runs -- with DIP_TARGET=direct so it points at RDS instead of the
+# compose container. That is the whole design: the pipeline is not a
+# reimplementation of the local build, it IS the local build, so the
+# 144 verify assertions keep their meaning in the cloud.
+#
+# Debian rather than Alpine on purpose. rebuild.sh leans on `LC_ALL=C
+# cut` and `tr` to slice Latin-1 Census files byte-wise; GNU coreutils
+# is what that behaviour was developed and verified against, and
+# busybox's versions are a gratuitous risk for ~40 MB of image size.
+# =====================================================================
+FROM public.ecr.aws/docker/library/debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# postgresql-client-16 from PGDG, not Debian's own package, which is 15.
+# RDS runs 16.16, and while psql is tolerant across majors, pinning the
+# client to the server's major is the difference between "probably fine"
+# and "known good" -- cheap insurance for a job whose whole purpose is
+# producing numbers someone will trust.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl gnupg \
+    && install -d /usr/share/postgresql-common/pgdg \
+    && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+         -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
+         > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        postgresql-client-16 \
+        awscli \
+        python3-minimal \
+        gzip \
+        unzip \
+        bash \
+    && apt-get purge -y curl gnupg && apt-get autoremove -y \
+    && rm -rf /var/lib/apt/lists/*
+
+# The SQL is the payload. Copied as a unit so the image and the
+# assertions it runs can never drift apart.
+WORKDIR /opt/dip
+COPY db/ ./db/
+COPY pipeline/run.sh ./run.sh
+COPY pipeline/xlsx_to_csv.py ./xlsx_to_csv.py
+RUN chmod +x ./run.sh ./db/rebuild.sh ./xlsx_to_csv.py
+
+ENV DIP_TARGET=direct \
+    DATA_DIR=/tmp/datasets
+
+ENTRYPOINT ["/opt/dip/run.sh"]
