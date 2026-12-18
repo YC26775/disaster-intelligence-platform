@@ -9,9 +9,9 @@ Expected layout (what `db/rebuild.sh` reads):
 ```
 datasets/
   Census/relations/state/national_state2020.txt
-  Census/relations/state/state-geocodes-v2025.csv
+  Census/relations/state/state-geocodes-v2025.csv                   # converted, see below
   Census/relations/county/2025_Gaz_counties_national.txt
-  Census/relations/countydemographic/CO-99-10.txt
+  Census/relations/countydemographic/CO-99-10.txt                   # lowercase upstream
   Census/relations/countydemographic/co-est00int-tot.csv
   Census/relations/countydemographic/co-est2020-alldata.csv
   Census/relations/countydemographic/co-est2025-alldata.csv
@@ -41,6 +41,25 @@ A "successful" run that printed `SKIPPING` is not a complete database. Check the
 
 Download URLs are documented in [`../db/README.md`](../db/README.md#source-files).
 `scripts/download_datasets.sh` is intended to recreate this whole tree from scratch.
+`backend/ingest/handler.py` now does the equivalent for the S3 raw zone, and every URL in
+it has been verified — including the four that are not guessable from the landing pages:
+`pr-99-1.txt` lives under `popest/tables/`, not `popest/datasets/`;
+`cc-est2025-agesex-72.csv` is among the *county* files, because Puerto Rico is simply
+FIPS 72 and no `municipios/` directory exists for the 2020–2025 vintage; and the two
+above.
+
+## Two names that do not match upstream
+
+- **`state-geocodes-v2025.csv` is not something you can download.** Census publishes this
+  table only as `state-geocodes-v2025.xlsx`, at
+  `https://www2.census.gov/programs-surveys/popest/geographies/2025/state-geocodes-v2025.xlsx`.
+  The `.csv` the loader reads is a local conversion of it, and the original spreadsheet
+  is kept beside it in `Census/relations/state/raw/`. Anything rebuilding this tree
+  automatically has to fetch the `.xlsx` and convert.
+- **`CO-99-10.txt` is `co-99-10.txt` upstream.** The tree and `rebuild.sh` agree on the
+  uppercase spelling, so nothing breaks on macOS, whose filesystem is case-insensitive by
+  default. Save the upstream name verbatim onto a case-sensitive filesystem, though, and
+  `need()` fails on a file that is sitting right there. Rename on download.
 
 ## Notes for whoever writes the download script
 

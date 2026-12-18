@@ -30,7 +30,11 @@ INSERT INTO femadisastercost (
     disasternumber, iaapprovedcount, ihpapprovedusd, haapprovedusd, onaapprovedusd,
     paobligatedusd, pacatabusd, pacatc2gusd, hmgpobligatedusd,
     paloaddate, ialoaddate, sourcerefresh)
-SELECT s.disaster_number, s.total_number_ia_approved,
+-- ::integer because iaapprovedcount is a count of applications and
+-- FEMA now serialises it as "28853.00". Every value observed is whole;
+-- verify/fema_cost.sql asserts that none was rounded, so a genuine
+-- fraction appearing upstream fails the gate instead of vanishing.
+SELECT s.disaster_number, s.total_number_ia_approved::integer,
        s.total_amount_ihp_approved, s.total_amount_ha_approved, s.total_amount_ona_approved,
        s.total_obligated_amount_pa, s.total_obligated_amount_cat_ab,
        s.total_obligated_amount_cat_c2g, s.total_obligated_amount_hmgp,

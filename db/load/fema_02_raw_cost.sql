@@ -38,9 +38,15 @@
 --     totalObligatedAmountHmgp  2,897 / 4,003  (72.4%)
 --     totalAmountIhpApproved      615 / 4,003  (15.4%)
 -- ---------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS raw.fema_disaster_summaries (
+DROP TABLE IF EXISTS raw.fema_disaster_summaries;
+
+CREATE TABLE raw.fema_disaster_summaries (
     disaster_number                INTEGER,
-    total_number_ia_approved       INTEGER,
+    -- NUMERIC, not INTEGER, because that is what FEMA now sends: as of
+    -- December 2026 the v1 export renders this count as "28853.00".
+    -- A raw table mirrors the file, so the widening belongs here and the
+    -- narrowing belongs in the transform, where it is checked.
+    total_number_ia_approved       NUMERIC,
     total_amount_ihp_approved      NUMERIC(16,2),
     total_amount_ha_approved       NUMERIC(16,2),
     total_amount_ona_approved      NUMERIC(16,2),
@@ -73,7 +79,9 @@ CREATE TABLE IF NOT EXISTS raw.fema_disaster_summaries (
 -- fema_03_cost.sql routes them to femapastateobligation so their
 -- $9.4 BILLION stays in the accounting.
 -- ---------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS raw.fema_pa_projects (
+DROP TABLE IF EXISTS raw.fema_pa_projects;
+
+CREATE TABLE raw.fema_pa_projects (
     disaster_number           INTEGER,
     declaration_date          TIMESTAMPTZ,
     incident_type             TEXT,
@@ -101,5 +109,8 @@ CREATE TABLE IF NOT EXISTS raw.fema_pa_projects (
     hash                      TEXT
 );
 
-TRUNCATE raw.fema_disaster_summaries;
-TRUNCATE raw.fema_pa_projects;
+-- Created empty above; rebuild.sh COPYs into both immediately after.
+-- DROP rather than TRUNCATE for the same reason as fema_00_raw.sql: the
+-- column list here IS the contract with a positional COPY, and
+-- CREATE TABLE IF NOT EXISTS leaves an existing database on the old
+-- shape while this file claims the new one.

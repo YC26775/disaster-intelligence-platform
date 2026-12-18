@@ -163,3 +163,20 @@ SELECT reasoncode, count(*) AS n,
                                 'COST_ORPHAN_DISASTER')
             THEN 'PASS' ELSE 'FAIL' END AS result
 FROM etl.reject_rows WHERE sourcesystem='FEMA_PA' GROUP BY 1 ORDER BY 2 DESC;
+
+\echo '=== iaapprovedcount: narrowed from NUMERIC without rounding ==='
+-- FEMA began sending this count as "28853.00" in Dec 2026. The raw
+-- table mirrors that as NUMERIC and the transform casts to INTEGER;
+-- this asserts the cast lost nothing, so a genuinely fractional value
+-- upstream fails the run rather than being silently rounded.
+SELECT count(*) FILTER (WHERE s.total_number_ia_approved
+                              <> trunc(s.total_number_ia_approved))  AS fractional_raw,
+       count(*) FILTER (WHERE c.iaapprovedcount IS DISTINCT FROM
+                              s.total_number_ia_approved::integer)   AS mismatched,
+       CASE WHEN count(*) FILTER (WHERE s.total_number_ia_approved
+                                        <> trunc(s.total_number_ia_approved)) = 0
+             AND count(*) FILTER (WHERE c.iaapprovedcount IS DISTINCT FROM
+                                        s.total_number_ia_approved::integer) = 0
+            THEN 'PASS' ELSE 'FAIL' END AS result
+FROM femadisastercost c
+JOIN raw.fema_disaster_summaries s ON s.disaster_number = c.disasternumber;

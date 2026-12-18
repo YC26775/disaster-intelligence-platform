@@ -28,7 +28,36 @@ CENSUS="$DATA_DIR/Census/relations"
 # locale. The Gazetteer is genuinely UTF-8 (it carries "Doña Ana County"),
 # and without this psql would infer client_encoding from $LANG -- giving a
 # different answer in an interactive Terminal than in a CI runner.
-PSQL="docker exec -i -e PGCLIENTENCODING=UTF8 $CONTAINER psql -U $DBUSER -d $DB -v ON_ERROR_STOP=1 -q"
+# WHERE THIS RUNS. Default `docker` keeps the original behaviour exactly:
+# psql inside the local compose container. `direct` uses a psql on PATH and
+# the standard PG* environment variables, so the same script can rebuild a
+# managed instance -- RDS, or anything else that speaks Postgres -- with no
+# other change. This is what lets the cloud pipeline run the SAME verified
+# SQL as the laptop rather than a reimplementation of it.
+DIP_TARGET="${DIP_TARGET:-docker}"
+
+case "$DIP_TARGET" in
+  docker)
+    PG="docker exec -i -e PGCLIENTENCODING=UTF8 $CONTAINER psql -U $DBUSER -d $DB"
+    ;;
+  direct)
+    command -v psql >/dev/null || { echo "DIP_TARGET=direct needs psql on PATH." >&2; exit 1; }
+    [ -n "${PGHOST:-}" ] || { echo "DIP_TARGET=direct needs PGHOST set." >&2; exit 1; }
+    export PGCLIENTENCODING=UTF8
+    # RDS enforces rds.force_ssl, and psql would otherwise happily try
+    # plaintext first; requiring it up front turns a confusing mid-run
+    # failure into an immediate one.
+    export PGSSLMODE="${PGSSLMODE:-require}"
+    export PGDATABASE="${PGDATABASE:-$DB}"
+    export PGUSER="${PGUSER:-$DBUSER}"
+    PG="psql"
+    ;;
+  *) echo "DIP_TARGET must be 'docker' or 'direct', got '$DIP_TARGET'." >&2; exit 1 ;;
+esac
+
+PSQL="$PG -v ON_ERROR_STOP=1 -q"
+# Scalar query helper. `< /dev/null` for the same reason as psql_c below.
+psql_q()  { $PG -tAc "$1" < /dev/null; }
 psql_f()  { $PSQL -f - < "$1"; }
 # `< /dev/null` is load-bearing: $PSQL runs `docker exec -i`, which reads
 # stdin. Called inside a `while read` loop it would otherwise swallow the
@@ -47,22 +76,34 @@ step()    { echo; echo ">>> $*"; }
 bytecut() { LC_ALL=C cut "$@"; }
 bytetr()  { LC_ALL=C tr  "$@"; }
 
-if ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
-  echo "Postgres container '$CONTAINER' is not running." >&2
-  echo "Start it with:  docker compose up -d" >&2
-  exit 1
-fi
+if [ "$DIP_TARGET" = docker ]; then
+  if ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
+    echo "Postgres container '$CONTAINER' is not running." >&2
+    echo "Start it with:  docker compose up -d" >&2
+    exit 1
+  fi
 
-# First run after `compose up` can race the server's own startup.
-for _ in $(seq 1 30); do
-  docker exec "$CONTAINER" pg_isready -U "$DBUSER" -q && break
-  sleep 1
-done
+  # First run after `compose up` can race the server's own startup.
+  for _ in $(seq 1 30); do
+    docker exec "$CONTAINER" pg_isready -U "$DBUSER" -q && break
+    sleep 1
+  done
 
-if ! docker exec "$CONTAINER" psql -U "$DBUSER" -lqtA -F'|' | cut -d'|' -f1 | grep -qx "$DB"; then
-  echo "Database '$DB' does not exist." >&2
-  echo "Create it with:  docker exec $CONTAINER psql -U $DBUSER -c 'CREATE DATABASE $DB;'" >&2
-  exit 1
+  if ! docker exec "$CONTAINER" psql -U "$DBUSER" -lqtA -F'|' | cut -d'|' -f1 | grep -qx "$DB"; then
+    echo "Database '$DB' does not exist." >&2
+    echo "Create it with:  docker exec $CONTAINER psql -U $DBUSER -c 'CREATE DATABASE $DB;'" >&2
+    exit 1
+  fi
+else
+  # One round trip proves host, port, credentials, TLS and database all at
+  # once -- far better than discovering a bad password after the first
+  # migration has already run.
+  if ! psql_q "SELECT 1" >/dev/null 2>&1; then
+    echo "Cannot reach Postgres at ${PGHOST}:${PGPORT:-5432} as ${PGUSER} (db ${PGDATABASE})." >&2
+    echo "Check PGHOST/PGUSER/PGPASSWORD/PGDATABASE and that this address is allowed by the security group." >&2
+    exit 1
+  fi
+  echo ">>> target: ${PGUSER}@${PGHOST}:${PGPORT:-5432}/${PGDATABASE} ($(psql_q "SHOW server_version" | cut -d' ' -f1))"
 fi
 
 need() { [ -f "$1" ] || { echo "MISSING SOURCE FILE: $1" >&2; echo "See db/README.md for download URLs." >&2; exit 1; }; }
@@ -195,14 +236,37 @@ trap cleanup EXIT
 # otherwise fall back to whatever is already in raw.fema_declarations so a
 # refresh still works without the 22 MB file on disk.
 FEMA_CSV="$DATA_DIR/FEMA/DisasterDeclarationsSummaries.csv"
+# COPY is positional, so the CSV's header IS the contract -- a column
+# added, removed or moved upstream silently shifts every later value into
+# the wrong column, or fails thirty seconds in with Postgres's unhelpful
+# "extra data after last expected column". Checking first turns that into
+# a message that says what actually changed. FEMA did exactly this in
+# December 2026, adding declarationRequestDate at position 22.
+fema_header_check() {
+  local expected="$SCRIPT_DIR/load/fema_declarations.header"
+  [ -f "$expected" ] || { echo "MISSING: $expected" >&2; exit 1; }
+  if ! head -1 "$1" | tr -d '\r' | diff -q - "$expected" >/dev/null 2>&1; then
+    echo "FEMA CSV HEADER CHANGED -- refusing to load." >&2
+    echo "  file:     $1" >&2
+    echo "  expected: $expected" >&2
+    echo "  (< upstream now, > what the loader expects)" >&2
+    diff <(head -1 "$1" | tr -d '\r' | tr ',' '\n') \
+         <(tr -d '\r' < "$expected" | tr ',' '\n') >&2 || true
+    echo >&2
+    echo "Column ORDER is the contract. Update db/load/fema_00_raw.sql to" >&2
+    echo "match, then update $expected." >&2
+    exit 1
+  fi
+}
+
 if [ -f "$FEMA_CSV" ]; then
   step "Mirroring FEMA source into raw"
+  fema_header_check "$FEMA_CSV"
   psql_f "$SCRIPT_DIR/load/fema_00_raw.sql"
   copy_in "raw.fema_declarations FROM STDIN WITH (FORMAT csv, HEADER)" < "$FEMA_CSV"
 fi
 
-if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
-     "SELECT to_regclass('raw.fema_declarations') IS NOT NULL" | grep -q t; then
+if psql_q "SELECT to_regclass('raw.fema_declarations') IS NOT NULL" | grep -q t; then
   step "Loading FEMA facts"
   psql_f "$SCRIPT_DIR/load/fema_01_facts.sql"
 else
@@ -276,8 +340,7 @@ if [ -n "$noaa_files" ]; then
   done
 fi
 
-if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
-     "SELECT count(*) > 0 FROM raw.storm_events" | grep -q t; then
+if psql_q "SELECT count(*) > 0 FROM raw.storm_events" | grep -q t; then
   step "Loading NOAA facts"
   psql_f "$SCRIPT_DIR/seeds/003_event_type.sql"
   psql_f "$SCRIPT_DIR/seeds/004_noaa_state_crosswalk.sql"
@@ -332,26 +395,22 @@ VERIFY_LOG="$(mktemp -t dip-verify.XXXXXX)"
 step "Rebuilding summary tables (serving layer)"
 psql_f "$SCRIPT_DIR/load/rollup_01_county_year.sql"
 
-verify_one() { docker exec -i "$CONTAINER" psql -U "$DBUSER" -d "$DB" -f - < "$1"; }
+verify_one() { $PG -f - < "$1"; }
 {
   verify_one "$SCRIPT_DIR/verify/census.sql"
   verify_one "$SCRIPT_DIR/verify/pr.sql"
-  if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
-       "SELECT count(*) > 0 FROM femadisaster" | grep -q t; then
+  if psql_q "SELECT count(*) > 0 FROM femadisaster" | grep -q t; then
     verify_one "$SCRIPT_DIR/verify/fema.sql"
   fi
   # cost tables are optional -- verify only if they were actually loaded
-  if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
-       "SELECT to_regclass('femadisastercost') IS NOT NULL
+  if psql_q "SELECT to_regclass('femadisastercost') IS NOT NULL
                AND EXISTS (SELECT 1 FROM femadisastercost)" | grep -q t; then
     verify_one "$SCRIPT_DIR/verify/fema_cost.sql"
   fi
-  if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
-       "SELECT count(*) > 0 FROM storm_event" | grep -q t; then
+  if psql_q "SELECT count(*) > 0 FROM storm_event" | grep -q t; then
     verify_one "$SCRIPT_DIR/verify/noaa.sql"
   fi
-  if docker exec "$CONTAINER" psql -U "$DBUSER" -d "$DB" -tAc \
-       "SELECT to_regclass('county_year_summary') IS NOT NULL
+  if psql_q "SELECT to_regclass('county_year_summary') IS NOT NULL
                AND EXISTS (SELECT 1 FROM county_year_summary)" | grep -q t; then
     verify_one "$SCRIPT_DIR/verify/rollup.sql"
   fi

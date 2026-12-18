@@ -10,13 +10,28 @@
 -- Column ORDER must match the CSV exactly -- COPY is positional and
 -- ignores the header names (the file is camelCase, the table snake_case).
 --
--- Loaded by TRUNCATE + COPY, not upsert: OpenFEMA publishes one complete
--- file, so a full replace is both simpler and genuinely idempotent (it
--- also removes rows FEMA has withdrawn, which an upsert would leave
--- behind as phantoms).
+-- Loaded by DROP + CREATE + COPY, not upsert: OpenFEMA publishes one
+-- complete file, so a full replace is both simpler and genuinely
+-- idempotent (it also removes rows FEMA has withdrawn, which an upsert
+-- would leave behind as phantoms).
+--
+-- WHY DROP RATHER THAN TRUNCATE. Because COPY is positional, the table's
+-- physical column order IS the contract with the file. `CREATE TABLE IF
+-- NOT EXISTS` + TRUNCATE cannot honour that when FEMA adds a column: the
+-- DDL below would describe the new shape while an existing database kept
+-- the old one, and `ALTER TABLE ... ADD COLUMN` can only append, never
+-- insert at position 22. Dropping costs nothing -- this table is a
+-- mirror that is refilled on the very next statement -- and it
+-- guarantees the running table always matches this file exactly.
+--
+-- 2026-12: FEMA added `declarationRequestDate` at position 22. Any
+-- database built before that has the 28-column shape; the drop is what
+-- migrates it.
 -- =====================================================================
 
-CREATE TABLE IF NOT EXISTS raw.fema_declarations (
+DROP TABLE IF EXISTS raw.fema_declarations;
+
+CREATE TABLE raw.fema_declarations (
     fema_declaration_string    TEXT,
     disaster_number            INTEGER,
     state                      TEXT,
@@ -38,6 +53,7 @@ CREATE TABLE IF NOT EXISTS raw.fema_declarations (
     place_code                 TEXT,
     designated_area            TEXT,
     declaration_request_number INTEGER,
+    declaration_request_date   TIMESTAMP,
     last_ia_filing_date        TIMESTAMP,
     incident_id                TEXT,
     region                     INTEGER,
@@ -47,5 +63,5 @@ CREATE TABLE IF NOT EXISTS raw.fema_declarations (
     id                         TEXT NOT NULL PRIMARY KEY
 );
 
--- Full replace. Safe to re-run; rebuild.sh COPYs immediately after.
-TRUNCATE raw.fema_declarations;
+-- The table is created empty by the statement above; rebuild.sh COPYs
+-- into it immediately after. No TRUNCATE is needed any more.

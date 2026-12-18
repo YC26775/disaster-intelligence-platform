@@ -165,19 +165,25 @@ docker exec dip-pg psql -U postgres \
   -c "DROP DATABASE dip_test;"
 ```
 
-Expected row counts on success:
+Expected row counts on success. **The FEMA figures are a snapshot, not a constant** —
+OpenFEMA publishes a live file and new declarations land continuously, so every
+FEMA-derived count below grows with each refresh. The NOAA and Census figures are stable,
+because those are closed historical datasets. Counts below were taken 2026-03; as of
+2026-12 the FEMA source carried 70,702 rows.
 
 | table | rows | | table | rows |
 | :-- | --: | :-- | :-- | --: |
-| `state` | 57 | | `raw.fema_declarations` | 70,088 |
-| `county` | 3,247 | | `femadisaster` | 5,214 |
-| `countyfipscrosswalk` | 5 | | `femacountydesignation` | 67,570 |
-| `countydemographic` | 96,610 | | `femaareadesignation` | 1,598 |
-| `staging_*` | 0 | | `etl.reject_rows` (FEMA) | 83 |
+| `state` | 57 | | `raw.fema_declarations` † | 70,088 |
+| `county` | 3,247 | | `femadisaster` † | 5,214 |
+| `countyfipscrosswalk` | 5 | | `femacountydesignation` † | 67,570 |
+| `countydemographic` | 96,610 | | `femaareadesignation` † | 1,598 |
+| `staging_*` | 0 | | `etl.reject_rows` (FEMA) † | 83 |
 | `noaa_state_crosswalk` | 4 | | of which PR (`72*`) | 2,340 |
 | `raw.storm_events` (1996–2026) | 1,803,985 | | `storm_event` | 1,801,528 |
 | `storm_episode` | 397,177 | | `etl.reject_rows` (NOAA) | 2,457 |
 | | | | `etl.unattributed` (NOAA) | 89,231 |
+
+† Moves with every FEMA refresh. See the note above.
 | `event_type` | 66 | | `raw.nws_zone_county` | 4,875 |
 | `zone_county_crosswalk` | 4,807 | | `storm_event_county` | 1,791,657 |
 
@@ -258,9 +264,9 @@ download script.
 | File | Path under `$DATA_DIR` | Source |
 | :-- | :-- | :-- |
 | `national_state2020.txt` | `Census/relations/state/` | [Census ANSI state file](https://www.census.gov/library/reference/code-lists/ansi.html) |
-| `state-geocodes-v2025.csv` | `Census/relations/state/` | [Census region/division reference files](https://www.census.gov/programs-surveys/popest/geographies/reference-files.html) |
+| `state-geocodes-v2025.csv` ‡ | `Census/relations/state/` | [Census region/division reference files](https://www.census.gov/programs-surveys/popest/geographies/reference-files.html) |
 | `2025_Gaz_counties_national.txt` | `Census/relations/county/` | [Census Gazetteer — counties](https://www.census.gov/geographies/reference-files/time-series/geo/gazetteer-files.html) |
-| `CO-99-10.txt` | `Census/relations/countydemographic/` | [PEP 1990s county estimates](https://www2.census.gov/programs-surveys/popest/datasets/1990-2000/counties/asrh/) |
+| `CO-99-10.txt` § | `Census/relations/countydemographic/` | [PEP 1990s county estimates](https://www2.census.gov/programs-surveys/popest/datasets/1990-2000/counties/asrh/) |
 | `co-est00int-tot.csv` | `Census/relations/countydemographic/` | [PEP 2000s intercensal](https://www2.census.gov/programs-surveys/popest/datasets/2000-2010/intercensal/county/) |
 | `co-est2020-alldata.csv` | `Census/relations/countydemographic/` | [PEP vintage 2020](https://www2.census.gov/programs-surveys/popest/datasets/2010-2020/counties/totals/) |
 | `co-est2025-alldata.csv` | `Census/relations/countydemographic/` | [PEP vintage 2025](https://www2.census.gov/programs-surveys/popest/datasets/2020-2025/counties/totals/) |
@@ -269,6 +275,16 @@ download script.
 | `PublicAssistanceFundedProjectsDetails.csv` | `FEMA/` | [OpenFEMA v2](https://www.fema.gov/openfema-data-page/public-assistance-funded-projects-details-v2) — county-level dollars, 277 MB |
 | `StormEvents_details-ftp_v1.0_dYYYY_*.csv` | `NOAA/` | [NOAA Storm Events bulk](https://www.ncei.noaa.gov/pub/data/swdi/stormevents/csvfiles/) |
 | `bp<DDmmmYY>.dbx` (zone→county) | `NOAA/` | [NWS Zone-County Correlation](https://www.weather.gov/gis/ZoneCounty) |
+
+‡ **Not a direct download.** Census publishes this only as `state-geocodes-v2025.xlsx`
+(under `popest/geographies/2025/`); the `.csv` in the tree is a local conversion of it.
+The original spreadsheet is kept beside it in `Census/relations/state/raw/`.
+
+§ **Upstream the file is lowercase** (`co-99-10.txt`). The tree and `rebuild.sh` both use
+the uppercase name, which agree with each other, so nothing breaks on macOS — its
+filesystem is case-insensitive by default. A download script that saves the upstream name
+verbatim onto a case-sensitive filesystem will fail `need()`; rename on download, or
+change both `need()` and the loader.
 
 `rebuild.sh` mirrors the FEMA CSV into `raw.fema_declarations` itself (full `TRUNCATE` +
 `COPY`). If the CSV is absent it falls back to whatever is already in `raw`, so a refresh
