@@ -60,4 +60,35 @@ fi
 echo ">>> staged:"
 du -sh "$DATA_DIR"/* | sed 's/^/    /'
 
-exec /opt/dip/db/rebuild.sh
+# --- build, then promote ---------------------------------------------
+# No `exec`: the swap has to run after rebuild.sh, and exec would
+# replace this process.
+#
+# DIP_BUILD_DB unset => build straight into PGDATABASE, the old
+# behaviour, which is what a scratch run or a local rebuild wants.
+# DIP_BUILD_DB set   => build there and promote only on success, so the
+# serving database survives both the 85-minute build and any failure.
+if [ -z "${DIP_BUILD_DB:-}" ]; then
+  echo ">>> building directly into ${PGDATABASE} (no DIP_BUILD_DB set)"
+  exec /opt/dip/db/rebuild.sh
+fi
+
+SERVE="$PGDATABASE"
+echo ">>> building into ${DIP_BUILD_DB}, serving database ${SERVE} untouched"
+
+# Recreate the build database from scratch. A half-finished one from a
+# previous failed run must not be reused: rebuild.sh skips work whose
+# tables already exist, so a stale build could be promoted with gaps.
+psql -d postgres -v ON_ERROR_STOP=1 -qc \
+  "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+   WHERE datname='${DIP_BUILD_DB}' AND pid <> pg_backend_pid()" < /dev/null >/dev/null
+psql -d postgres -v ON_ERROR_STOP=1 -qc "DROP DATABASE IF EXISTS ${DIP_BUILD_DB}" < /dev/null
+psql -d postgres -v ON_ERROR_STOP=1 -qc "CREATE DATABASE ${DIP_BUILD_DB}" < /dev/null
+
+# rebuild.sh reads PGDATABASE, so point it at the build database. Its
+# exit code is the gate: non-zero means a failed load or a failed
+# assertion, and either way nothing gets promoted.
+PGDATABASE="$DIP_BUILD_DB" /opt/dip/db/rebuild.sh
+
+echo
+PGDATABASE="$SERVE" DIP_BUILD_DB="$DIP_BUILD_DB" /opt/dip/swap.sh

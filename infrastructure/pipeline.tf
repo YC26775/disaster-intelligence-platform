@@ -172,7 +172,10 @@ resource "aws_ecs_task_definition" "rebuild" {
       { name = "PGHOST", value = aws_db_instance.main.address },
       { name = "PGPORT", value = tostring(aws_db_instance.main.port) },
       { name = "PGUSER", value = var.db_username },
+      # The SERVING database. run.sh builds into DIP_BUILD_DB and
+      # promotes to this one only on success -- see pipeline/swap.sh.
       { name = "PGDATABASE", value = var.db_name },
+      { name = "DIP_BUILD_DB", value = var.db_build_name },
       { name = "PGSSLMODE", value = "require" },
       { name = "DIP_LAKE_BUCKET", value = aws_s3_bucket.lake.id },
       { name = "DATA_DIR", value = "/tmp/datasets" },
@@ -324,10 +327,18 @@ resource "aws_sfn_state_machine" "pipeline" {
             }
           }
         }
+        # A full load is ~85 minutes against db.t4g.micro. Three hours is
+        # the "something is wedged" line, not a target: without it a hung
+        # task would hold the execution open indefinitely, and the .sync
+        # integration stops the task when the state times out.
+        TimeoutSeconds = 10800
+
         # No Retry. A failed rebuild is nearly always a data or logic
         # problem, and re-running it would just fail again more
         # expensively -- unlike ingest, where a transient HTTP error is
-        # the likeliest cause.
+        # the likeliest cause. Safety is not the reason: the build runs
+        # in DIP_BUILD_DB and is promoted only on success, so a failed
+        # run leaves the serving database untouched either way.
         Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Alert" }]
         ResultPath = "$.rebuild"
         Next       = "Done"
@@ -373,6 +384,7 @@ resource "aws_cloudwatch_log_group" "states" {
 # on its own and once as the state machine's first state.
 resource "aws_scheduler_schedule" "pipeline_monthly" {
   name                         = "dip-pipeline-monthly"
+  state                        = var.pipeline_schedule_enabled ? "ENABLED" : "DISABLED"
   schedule_expression          = "cron(0 7 3 * ? *)"
   schedule_expression_timezone = "UTC"
   flexible_time_window { mode = "OFF" }

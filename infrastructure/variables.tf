@@ -143,3 +143,40 @@ variable "pipeline_memory" {
   type        = number
   default     = 2048
 }
+
+variable "db_build_name" {
+  description = <<-DESC
+    Scratch database the monthly rebuild is built into, promoted to
+    db_name only once rebuild.sh exits 0 with the verify gate passed.
+
+    This exists because rebuild.sh is destructive: it drops every curated
+    table, county_year_summary included, which the API reads on every
+    request. Building in place would take the site down for the whole
+    85-minute run and leave it down if the run failed partway.
+
+    Set this to "" to build directly into db_name instead -- the old
+    behaviour, and still what a local rebuild does.
+  DESC
+  type        = string
+  default     = "disaster_build"
+}
+
+variable "pipeline_schedule_enabled" {
+  description = <<-DESC
+    Whether the monthly pipeline fires on its own.
+
+    DISABLED as of 2026-12-18. Rebuild-then-swap isolates the DATA --
+    the serving database is untouched until the gate passes -- but it
+    does nothing about I/O. Build and serve share one db.t4g.micro, and
+    a live run drove DiskQueueDepth to 8.6 while CPU sat at 8%. New
+    connections stopped completing inside the API's 5s pool timeout and
+    the site returned 500s for as long as the rebuild ran. Stopping the
+    task brought it back in 30 seconds.
+
+    Re-enable once the build no longer starves the serving database:
+    raise work_mem so the big joins stop spilling to temp files, or move
+    the build off this instance.
+  DESC
+  type        = bool
+  default     = false
+}
