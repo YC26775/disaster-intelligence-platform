@@ -117,7 +117,7 @@ locals {
     # configuration update drains the warm execution environments, so
     # nothing keeps a pooled connection open to the old instance.
     DIP_DB_HOST     = nonsensitive(data.aws_ssm_parameter.db_host.value)
-    DIP_DB_PORT     = tostring(aws_db_instance.main.port)
+    DIP_DB_PORT     = tostring(var.db_port)
     DIP_DB_NAME     = var.db_name
     DIP_DB_USER     = var.db_username
     DIP_DB_PASSWORD = random_password.db.result

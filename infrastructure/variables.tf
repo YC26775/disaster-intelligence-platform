@@ -67,6 +67,23 @@ variable "db_allocated_storage" {
   default     = 20
 }
 
+variable "db_port" {
+  description = "Postgres port. Also the port of every instance the pipeline restores, because a snapshot restore keeps it."
+  type        = number
+  default     = 5432
+}
+
+# Terraform does not own the serving instance -- see the note in rds.tf.
+# This exists so the BOOTSTRAP path is real code rather than a paragraph:
+# on an empty account, set it true, apply to get a first instance, point
+# /dip/db/serving-host at it, then set it back to false. On an account
+# that already has a serving instance, true would build a second one.
+variable "create_seed_db" {
+  description = "Create the first serving instance. Only true when bootstrapping an empty account."
+  type        = bool
+  default     = false
+}
+
 variable "db_name" {
   description = "Initial database name. Matches the local `disaster` database."
   type        = string

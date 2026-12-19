@@ -89,8 +89,22 @@ resource "aws_db_parameter_group" "main" {
   }
 }
 
-# --- the instance -----------------------------------------------------
+# --- the seed instance ------------------------------------------------
+# count, because after the first promotion Terraform does not own the
+# instance that is serving: the pipeline restores a new one each month
+# and repoints the API at it (see the note below). An instance resource
+# pinned to one identifier would then describe a retired machine, and
+# retiring THAT machine would need state surgery.
+#
+# So instance lifecycle belongs to the pipeline, and what stays here is
+# everything an instance plugs into -- subnet group, parameter group,
+# security group, credentials -- all of which the restored instances
+# inherit from the snapshot and keep using. The one thing Terraform
+# cannot bootstrap this way is the FIRST instance, which is what
+# create_seed_db is for.
 resource "aws_db_instance" "main" {
+  count = var.create_seed_db ? 1 : 0
+
   identifier = "${var.project}-pg"
 
   engine         = "postgres"
@@ -113,7 +127,7 @@ resource "aws_db_instance" "main" {
   vpc_security_group_ids = [aws_security_group.db.id]
   parameter_group_name   = aws_db_parameter_group.main.name
   publicly_accessible    = true # see the networking note at the top
-  port                   = 5432
+  port                   = var.db_port
 
   multi_az = false # a portfolio demo does not need an AZ failover at 2x the price
 
@@ -156,8 +170,13 @@ resource "aws_db_instance" "main" {
 # That makes the serving host something the PIPELINE decides, not
 # something Terraform computes. Hence a parameter Terraform seeds once
 # and then only reads: ignore_changes keeps apply from dragging the host
-# back to whichever instance aws_db_instance.main happens to be, and the
-# data source below means a plan after a promotion is still clean.
+# back to a stale value, and the data source below means a plan after a
+# promotion is still clean.
+#
+# The literal below is only ever written on an empty account where no
+# instance exists yet to point at. Anywhere else ignore_changes means
+# the pipeline's value stands and this expression is never evaluated
+# against the live parameter.
 #
 # Not a Route 53 CNAME, which is the more usual alias for this. The DSN
 # in backend/app/config.py sets no sslmode, so libpq uses "prefer":
@@ -169,7 +188,7 @@ resource "aws_ssm_parameter" "db_host" {
   name        = "/${var.project}/db/serving-host"
   description = "Endpoint of the instance currently serving the API. Written by the pipeline on promotion."
   type        = "String"
-  value       = aws_db_instance.main.address
+  value       = var.create_seed_db ? one(aws_db_instance.main[*].address) : "pending-first-promotion"
 
   lifecycle {
     ignore_changes = [value]

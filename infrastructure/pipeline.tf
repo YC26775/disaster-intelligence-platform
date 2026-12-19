@@ -158,8 +158,11 @@ data "aws_iam_policy_document" "pipeline_task" {
       "rds:AddTagsToResource",
     ]
     resources = [
-      aws_db_instance.main.arn,
-      "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:db:${var.project}-pg-build-*",
+      # "-pg*" rather than a reference to a specific instance: this has
+      # to cover whichever instance is serving when the run starts, and
+      # that is a "-pg-build-" name after the first promotion and a
+      # bare "-pg" seed before it.
+      "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:db:${var.project}-pg*",
       "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:snapshot:${var.project}-pg-build-*",
     ]
   }
@@ -251,8 +254,12 @@ resource "aws_ecs_task_definition" "rebuild" {
 
     environment = [
       { name = "DIP_TARGET", value = "direct" },
-      { name = "PGHOST", value = aws_db_instance.main.address },
-      { name = "PGPORT", value = tostring(aws_db_instance.main.port) },
+      # No PGHOST default. Every stage that talks to a database resolves
+      # one at runtime from SSM -- run.sh from DIP_BUILD_HOST_PARAM,
+      # promote/cleanup from the pointer -- and a baked-in default here
+      # would be a stale address pointing at a retired instance. run.sh
+      # fails loudly on an unset PGHOST, which is the behaviour wanted.
+      { name = "PGPORT", value = tostring(var.db_port) },
       { name = "PGUSER", value = var.db_username },
       # The SERVING database. run.sh builds into DIP_BUILD_DB and
       # promotes to this one only on success -- see pipeline/swap.sh.

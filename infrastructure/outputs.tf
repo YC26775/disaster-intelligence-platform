@@ -12,9 +12,11 @@ output "region" {
 # Read credentials with:
 #   aws secretsmanager get-secret-value --secret-id dip/db/master \
 #     --profile dip --query SecretString --output text
+# Reads the pointer, not an instance resource, so it follows a promotion
+# instead of naming whichever instance was built first.
 output "db_endpoint" {
-  description = "Hostname of the serving database."
-  value       = aws_db_instance.main.address
+  description = "Hostname of the instance currently serving the API."
+  value       = nonsensitive(data.aws_ssm_parameter.db_host.value)
 }
 
 output "db_secret_name" {
