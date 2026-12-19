@@ -75,13 +75,45 @@ fi
 echo ">>> 1/2 updating $PARAM"
 aws ssm put-parameter --name "$PARAM" --value "$NEW_HOST" --type String --overwrite >/dev/null
 
+# The two writes have to agree, and between here and the end of the
+# Lambda update they do not. If the second write fails, the parameter is
+# ahead of what is actually serving, and the next `terraform apply`
+# would read it and move the API with nobody having decided to. Measured
+# the hard way on 2026-12-18: a KeyError between the two left exactly
+# that split, and only an unrelated plan check surfaced it.
+undo_param() {
+  echo "!! Lambda update failed -- restoring $PARAM to $OLD_HOST" >&2
+  aws ssm put-parameter --name "$PARAM" --value "$OLD_HOST" \
+    --type String --overwrite >/dev/null || \
+    echo "!! COULD NOT RESTORE $PARAM. Set it to $OLD_HOST by hand." >&2
+}
+trap undo_param ERR
+
 echo ">>> 2/2 updating the API's environment (this drains warm containers)"
+# NEW_HOST has to be exported ON the python process: it runs inside this
+# command substitution, not in the aws call below it.
 ENV_JSON=$(aws lambda get-function-configuration --function-name "$FN" \
   --query 'Environment.Variables' --output json \
-  | python3 -I -c "import json,sys,os; v=json.load(sys.stdin); v['DIP_DB_HOST']=os.environ['NEW_HOST']; print(json.dumps({'Variables':v}))")
-NEW_HOST="$NEW_HOST" aws lambda update-function-configuration --function-name "$FN" \
+  | NEW_HOST="$NEW_HOST" python3 -I -c "import json,sys,os; v=json.load(sys.stdin); v['DIP_DB_HOST']=os.environ['NEW_HOST']; print(json.dumps({'Variables':v}))")
+aws lambda update-function-configuration --function-name "$FN" \
   --environment "$ENV_JSON" >/dev/null
 aws lambda wait function-updated --function-name "$FN"
+trap - ERR
+
+# Optional self-check. An automated promotion that half-works is worse
+# than one that fails outright, because nothing downstream notices.
+if [ -n "${DIP_API_HEALTH:-}" ]; then
+  echo ">>> verifying the API answers from the new instance"
+  ok=0
+  for _ in $(seq 1 20); do
+    body=$(curl -s --max-time 10 "$DIP_API_HEALTH" 2>/dev/null || true)
+    case "$body" in
+      *'"summary_rows":'*) echo "    $body"; ok=1; break ;;
+    esac
+    sleep 3
+  done
+  [ "$ok" = "1" ] || echo "!! API did not return a healthy body; check it before trusting this." >&2
+fi
 
 echo
 echo "Promoted. The API now reads from $NEW_HOST."
