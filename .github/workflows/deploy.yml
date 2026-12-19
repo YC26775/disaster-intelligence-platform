@@ -37,13 +37,52 @@ permissions:
   contents: read
 
 jobs:
+  # Which parts changed, computed from git rather than from
+  # github.event.commits.*.modified. The expression form looked right
+  # and silently evaluated false on 2026-12-19 for a commit that plainly
+  # touched backend/ -- every job skipped, and a skipped deploy looks
+  # exactly like a successful one on the runs list. git diff is boring
+  # and inspectable: the file list is echoed into the log.
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      api: ${{ steps.f.outputs.api }}
+      web: ${{ steps.f.outputs.web }}
+      pipeline: ${{ steps.f.outputs.pipeline }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: f
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            printf 'api=true\nweb=true\npipeline=true\n' >> "$GITHUB_OUTPUT"
+            echo "manual run: everything"
+            exit 0
+          fi
+          before="${{ github.event.before }}"
+          # All-zero before = a branch that did not exist; fall back to
+          # the commit's own file list.
+          if [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+            files=$(git show --name-only --format= "${{ github.sha }}")
+          else
+            files=$(git diff --name-only "$before" "${{ github.sha }}")
+          fi
+          echo "changed files:"
+          echo "$files" | sed 's/^/  /'
+          match() { echo "$files" | grep -Eq "$1" && echo true || echo false; }
+          {
+            echo "api=$(match '^backend/')"
+            echo "web=$(match '^frontend/')"
+            echo "pipeline=$(match '^(pipeline|db)/')"
+          } >> "$GITHUB_OUTPUT"
+          echo "--- decisions ---"; tail -3 "$GITHUB_OUTPUT"
+
   api:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      contains(toJSON(github.event.commits.*.modified), 'backend/') ||
-      contains(toJSON(github.event.commits.*.added), 'backend/')
-    # arm64 natively. The Lambda is arm64 and so is the image's base; an
-    # x86 runner would need QEMU and turn a 2-minute build into 20.
+    needs: changes
+    if: needs.changes.outputs.api == 'true'
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
@@ -122,10 +161,8 @@ jobs:
           echo "Deployed \`${{ steps.build.outputs.tag }}\` to dip-api, 40 tests green against it." >> "$GITHUB_STEP_SUMMARY"
 
   web:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      contains(toJSON(github.event.commits.*.modified), 'frontend/') ||
-      contains(toJSON(github.event.commits.*.added), 'frontend/')
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -177,12 +214,8 @@ jobs:
             --paths /index.html --query 'Invalidation.Id' --output text
 
   pipeline-image:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      contains(toJSON(github.event.commits.*.modified), 'pipeline/') ||
-      contains(toJSON(github.event.commits.*.modified), 'db/') ||
-      contains(toJSON(github.event.commits.*.added), 'pipeline/') ||
-      contains(toJSON(github.event.commits.*.added), 'db/')
+    needs: changes
+    if: needs.changes.outputs.pipeline == 'true'
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
