@@ -56,4 +56,12 @@ aws rds delete-db-instance --db-instance-identifier "$BUILD_ID" \
   --skip-final-snapshot --delete-automated-backups \
   --query 'DBInstance.DBInstanceStatus' --output text
 aws ssm put-parameter --name "$ID_PARAM" --value "none" --type String --overwrite >/dev/null
+
+# Clear the endpoint too. A stale one fails safe -- promote's gate
+# cannot connect to a deleted instance and refuses -- but leaving a
+# parameter naming something that no longer exists invites someone to
+# trust it.
+HOST_PARAM="${DIP_BUILD_HOST_PARAM:-/${PROJECT}/db/build-host}"
+aws ssm put-parameter --name "$HOST_PARAM" --value "none" --type String --overwrite >/dev/null 2>&1 || true
+
 echo "Deleted. The serving instance was not touched."
