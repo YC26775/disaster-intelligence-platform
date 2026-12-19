@@ -49,3 +49,8 @@ output "distribution_id" {
   description = "Needed to invalidate the cache after a deploy."
   value       = aws_cloudfront_distribution.web.id
 }
+
+output "dashboard_url" {
+  description = "CloudWatch dashboard for the whole stack."
+  value       = "https://${var.region}.console.aws.amazon.com/cloudwatch/home?region=${var.region}#dashboards/dashboard/${aws_cloudwatch_dashboard.main.dashboard_name}"
+}

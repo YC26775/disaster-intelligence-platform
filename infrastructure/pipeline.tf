@@ -235,6 +235,29 @@ data "aws_iam_policy_document" "pipeline_task" {
     ]
     resources = [aws_lambda_function.api.arn]
   }
+
+  # Promotion moves the two instance-pinned RDS alarms onto the instance
+  # it just promoted; see repoint_alarms in promote-instance.sh.
+  #
+  # DescribeAlarms has no resource-level permissions -- it is list-shaped
+  # and AWS only accepts "*" -- so the write is where the scoping has to
+  # live. PutMetricAlarm names exactly the two alarms the pipeline owns
+  # the dimension of, which matters more than it looks: an alarm is a
+  # thing that can be silently defanged, and a wildcard here would let a
+  # compromised pipeline task quietly raise every threshold in the
+  # account before doing anything else.
+  statement {
+    actions   = ["cloudwatch:DescribeAlarms"]
+    resources = ["*"]
+  }
+
+  statement {
+    actions = ["cloudwatch:PutMetricAlarm"]
+    resources = [
+      aws_cloudwatch_metric_alarm.db_storage.arn,
+      aws_cloudwatch_metric_alarm.db_queue.arn,
+    ]
+  }
 }
 
 resource "aws_iam_role_policy" "pipeline_task" {

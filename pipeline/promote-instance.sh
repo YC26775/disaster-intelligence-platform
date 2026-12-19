@@ -233,6 +233,80 @@ sweep_rollback_snapshots() {
   return 0
 }
 
+# The two RDS alarms are pinned to a DBInstanceIdentifier, and that
+# identifier is about to stop existing. CloudWatch does not notice: an
+# alarm on a deleted instance sits in INSUFFICIENT_DATA forever, looking
+# calm. Left alone, the storage and saturation alarms would go quiet
+# after the first promotion and stay quiet.
+#
+# Terraform creates them and owns every threshold; this only moves the
+# dimension. So rather than restating the thresholds here, where they
+# would drift from monitoring.tf the first time either changed, read the
+# live alarm back and put it again with one field replaced. The alarm
+# names are fixed, so put-metric-alarm overwrites in place -- no delete,
+# and no window where the alarm does not exist.
+#
+# Non-fatal, and before the delete: an alarm still pointing at a live
+# instance is a smaller problem than one pointing at a dead one.
+repoint_alarms() {
+  local a spec out got
+  for a in "${PROJECT}-db-storage-low" "${PROJECT}-db-saturated"; do
+    spec=$(aws cloudwatch describe-alarms --alarm-names "$a" \
+             --query 'MetricAlarms[0]' --output json 2>/dev/null || echo "")
+    case "$spec" in
+      ''|null|None) echo "    ${a}: not found, skipping" ; continue ;;
+    esac
+
+    out=/tmp/alarm-${a}.json
+    if ! printf '%s' "$spec" | python3 -c '
+import json, sys
+# PutMetricAlarm rejects the read-only fields DescribeAlarms adds
+# (AlarmArn, StateValue, the timestamps), so whitelist rather than
+# blacklist: a field AWS adds later is then ignored, not fatal.
+KEEP = ("AlarmName AlarmDescription ActionsEnabled OKActions AlarmActions "
+        "InsufficientDataActions MetricName Namespace Statistic "
+        "ExtendedStatistic Dimensions Period Unit EvaluationPeriods "
+        "DatapointsToAlarm Threshold ComparisonOperator TreatMissingData "
+        "EvaluateLowSampleCountPercentile Metrics ThresholdMetricId").split()
+a = json.load(sys.stdin)
+out = {k: a[k] for k in KEEP if k in a and a[k] is not None}
+dims = out.get("Dimensions") or []
+if not any(d.get("Name") == "DBInstanceIdentifier" for d in dims):
+    sys.exit("no DBInstanceIdentifier dimension to move")
+out["Dimensions"] = [
+    {"Name": d["Name"], "Value": sys.argv[1]}
+    if d.get("Name") == "DBInstanceIdentifier" else d
+    for d in dims
+]
+json.dump(out, open(sys.argv[2], "w"))
+' "$NEW_ID" "$out" 2>/dev/null; then
+      echo "!! ${a}: could not rewrite; it still watches ${OLD_ID}." >&2
+      continue
+    fi
+
+    if ! aws cloudwatch put-metric-alarm --cli-input-json "file://${out}" >/dev/null 2>&1; then
+      echo "!! ${a}: put-metric-alarm failed; it still watches ${OLD_ID}." >&2
+      rm -f "$out"; continue
+    fi
+    rm -f "$out"
+
+    # Read it back. A put that silently did nothing is the failure mode
+    # worth catching, since the symptom is an alarm that never fires.
+    got=$(aws cloudwatch describe-alarms --alarm-names "$a" \
+            --query "MetricAlarms[0].Dimensions[?Name=='DBInstanceIdentifier'].Value | [0]" \
+            --output text 2>/dev/null || echo "")
+    if [ "$got" = "$NEW_ID" ]; then
+      echo "    ${a} -> ${NEW_ID}"
+    else
+      echo "!! ${a}: still reads '${got}', expected ${NEW_ID}." >&2
+    fi
+  done
+  return 0
+}
+
+echo ">>> repointing database alarms at ${NEW_ID}"
+repoint_alarms
+
 echo ">>> retiring ${OLD_ID}"
 retire_outgoing
 echo ">>> sweeping old rollback snapshots"
