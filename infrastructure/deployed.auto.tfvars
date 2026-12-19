@@ -13,4 +13,4 @@ api_image_tag = "4c4888a"
 # changing this line and applying is what promotes a new pipeline image.
 # Deliberately a manual step: the pipeline is the only component that
 # can destroy data, and it runs unattended once a month.
-pipeline_image_tag = "ffc146e"
+pipeline_image_tag = "e5cc783"
