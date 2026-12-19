@@ -64,13 +64,16 @@ aws ssm put-parameter --name "$ID_PARAM" --value "none" --type String --overwrit
 HOST_PARAM="${DIP_BUILD_HOST_PARAM:-/${PROJECT}/db/build-host}"
 aws ssm put-parameter --name "$HOST_PARAM" --value "none" --type String --overwrite >/dev/null 2>&1 || true
 
-# The seed snapshot, if provision died between taking it and deleting
-# it. Provision names it after the instance, so cleanup can find it
-# without another parameter. A snapshot is only ~$1/month against the
-# instance's ~$14, but a scheduled run that fails every month would
-# stack them up with nobody looking. Non-fatal and not found is normal:
-# a successful provision has already deleted it.
-SNAP="${BUILD_ID}-seed"
+# This run's rollback snapshot. On a FAILED run it is redundant: no
+# promotion happened, so the instance it was copied from is still
+# serving and there is nothing to roll back to. Deleting it here is what
+# keeps a pipeline that fails every month from stacking up a snapshot
+# each time with nobody looking.
+#
+# Derived from the identifier rather than passed in: provision builds
+# both names from the same timestamp, so dip-pg-build-202701030700
+# pairs with dip-rollback-202701030700.
+SNAP="${DIP_ROLLBACK_SNAPSHOT:-${PROJECT}-rollback-${BUILD_ID##*-}}"
 if aws rds describe-db-snapshots --db-snapshot-identifier "$SNAP" >/dev/null 2>&1; then
   aws rds delete-db-snapshot --db-snapshot-identifier "$SNAP" >/dev/null 2>&1 \
     && echo "    also deleted the orphaned seed snapshot ${SNAP}" \

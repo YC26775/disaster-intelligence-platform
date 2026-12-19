@@ -43,7 +43,13 @@ SOURCE_ID="$DIP_SOURCE_INSTANCE"
 OUT_PARAM="${DIP_BUILD_HOST_PARAM:-/${PROJECT}/db/build-host}"
 RETIRED_PARAM="${DIP_RETIRED_ID_PARAM:-/${PROJECT}/db/retired-instance-id}"
 CLASS="${DIP_BUILD_INSTANCE_CLASS:-db.t4g.micro}"
-BUILD_ID="${DIP_BUILD_INSTANCE_ID:-${PROJECT}-pg-build-$(date -u +%Y%m%d%H%M)}"
+STAMP="$(date -u +%Y%m%d%H%M)"
+BUILD_ID="${DIP_BUILD_INSTANCE_ID:-${PROJECT}-pg-build-${STAMP}}"
+# Named for what it CONTAINS, not for the instance it seeds. Its contents
+# are the serving database as it stood before this run, which is the
+# thing someone restoring it actually wants -- "${BUILD_ID}-seed" was
+# accurate about its job and misleading about its data.
+ROLLBACK_SNAP="${DIP_ROLLBACK_SNAPSHOT:-${PROJECT}-rollback-${STAMP}}"
 
 # --- retire last run's instance ---------------------------------------
 # promote-instance.sh leaves the instance it replaced running, because
@@ -151,12 +157,18 @@ aws ssm put-parameter --name "$ID_PARAM" --value "$BUILD_ID" --type String --ove
 aws ssm put-parameter --name "$OUT_PARAM" --value "none" --type String --overwrite >/dev/null
 echo "    claimed ${BUILD_ID} at ${ID_PARAM}"
 
-SNAP="${BUILD_ID}-seed"
+SNAP="$ROLLBACK_SNAP"
 echo ">>> snapshotting ${SOURCE_ID} as ${SNAP}"
-# Also a point-in-time restore point taken immediately before the run,
-# which is worth having on its own.
+# This snapshot does two jobs. It seeds the build instance, and it is
+# the ROLLBACK POINT for this run: a copy of the serving database taken
+# immediately before anything changed. Promote deletes the old instance
+# once the new one is verified, so this is what a rollback restores
+# from, and it is why one instance is enough.
 aws rds create-db-snapshot --db-instance-identifier "$SOURCE_ID" \
-  --db-snapshot-identifier "$SNAP" >/dev/null
+  --db-snapshot-identifier "$SNAP" \
+  --tags "Key=dip:role,Value=rollback" \
+         "Key=dip:source,Value=${SOURCE_ID}" \
+         "Key=dip:taken,Value=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >/dev/null
 aws rds wait db-snapshot-available --db-snapshot-identifier "$SNAP"
 echo "    snapshot available"
 
@@ -183,9 +195,10 @@ ENDPOINT=$(aws rds describe-db-instances --db-instance-identifier "$BUILD_ID" \
   --query 'DBInstances[0].Endpoint.Address' --output text)
 echo "    ${ENDPOINT}"
 
-# The seed snapshot has done its job; the instance is independent of it.
-aws rds delete-db-snapshot --db-snapshot-identifier "$SNAP" >/dev/null || \
-  echo "    (could not delete seed snapshot ${SNAP}; harmless, delete it by hand)"
+# The snapshot is deliberately NOT deleted here. The restore no longer
+# needs it, but the rollback does -- see above. Promote sweeps the
+# previous run's copy once this run's promotion is verified, so the
+# count stays flat instead of growing by one a month.
 
 # The endpoint, now that there is one. The identifier was claimed before
 # the restore; see above.

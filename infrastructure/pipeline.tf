@@ -150,10 +150,17 @@ data "aws_iam_policy_document" "pipeline_task" {
   # Reading the source instance's placement, and snapshotting it. The
   # snapshot is the only action here that touches the SERVING instance,
   # and it is block-level and incremental.
+  # A list call with no identifier is evaluated against every resource it
+  # would return, so this one cannot be name-scoped. It is read-only and
+  # returns nothing sensitive -- identifiers, sizes and timestamps.
+  statement {
+    actions   = ["rds:DescribeDBSnapshots"]
+    resources = ["*"]
+  }
+
   statement {
     actions = [
       "rds:DescribeDBInstances",
-      "rds:DescribeDBSnapshots",
       "rds:ListTagsForResource",
       "rds:CreateDBSnapshot",
       "rds:AddTagsToResource",
@@ -164,7 +171,10 @@ data "aws_iam_policy_document" "pipeline_task" {
       # that is a "-pg-build-" name after the first promotion and a
       # bare "-pg" seed before it.
       "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:db:${var.project}-pg*",
-      "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:snapshot:${var.project}-pg-build-*",
+      # The rollback snapshot provision takes at the start of a run, and
+      # keeps: it seeds the build instance AND is what a rollback
+      # restores from now that the old instance is deleted on promotion.
+      "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:snapshot:${var.project}-rollback-*",
     ]
   }
 
@@ -172,7 +182,7 @@ data "aws_iam_policy_document" "pipeline_task" {
     actions = ["rds:RestoreDBInstanceFromDBSnapshot"]
     resources = [
       "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:db:${var.project}-pg-build-*",
-      "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:snapshot:${var.project}-pg-build-*",
+      "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:snapshot:${var.project}-rollback-*",
       "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:subgrp:*",
       "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:pg:*",
     ]
@@ -205,10 +215,13 @@ data "aws_iam_policy_document" "pipeline_task" {
     }
   }
 
+  # Only the pipeline's own rollback snapshots, so a snapshot someone
+  # took by hand -- which is the one thing standing between a mistake
+  # and a rebuild -- is outside this role's reach entirely.
   statement {
     actions = ["rds:DeleteDBSnapshot"]
     resources = [
-      "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:snapshot:${var.project}-pg-build-*",
+      "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:snapshot:${var.project}-rollback-*",
     ]
   }
 
@@ -512,6 +525,7 @@ resource "aws_sfn_state_machine" "pipeline" {
               Environment = [
                 { Name = "DIP_API_HEALTH", Value = "https://${aws_cloudfront_distribution.web.domain_name}/api/health" },
                 { Name = "DIP_RETIRED_ID_PARAM", Value = local.retired_id_param },
+                { Name = "DIP_ROLLBACK_KEEP", Value = tostring(var.rollback_snapshots_kept) },
               ]
             }]
           }

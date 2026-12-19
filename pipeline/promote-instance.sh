@@ -140,37 +140,110 @@ if ARN=$(aws rds describe-db-instances --db-instance-identifier "$NEW_ID" \
     || echo "!! could not re-tag ${NEW_ID}; it stays deletable by cleanup. Tag it by hand." >&2
 fi
 
-# --- hand the outgoing instance to the next run -----------------------
-# The instance just replaced is the rollback target, so it stays up --
-# but nothing was ever coming back to delete it, and an unattended
-# monthly run would add a ~$14/month instance each time with no prompt.
-# So it is retagged "retired" and its identifier recorded, and the NEXT
-# run's provision stage deletes it. That holds exactly two instances
-# between runs: the one serving, and the one to roll back to.
+# --- retire the instance we just replaced -----------------------------
+# Deleted here rather than kept as a warm spare. A spare costs the same
+# as a worker -- $0.016/hr plus $0.115/GB-mo, about $14/month -- and
+# keeping one doubled the RDS bill to buy a 90-second rollback instead
+# of a ~15-minute one. Stopping it instead is not an option: RDS starts
+# a stopped instance again after seven days, which does not reach the
+# next monthly run.
 #
-# Everything below is bookkeeping, deliberately after both writes that
-# matter and deliberately non-fatal. A failure here costs money, which
-# someone notices; failing the stage after a successful promotion would
-# cost a working promotion, which is worse.
+# What replaces it is the snapshot provision took at the start of this
+# run, before anything changed. Restoring that is the rollback, and it
+# is what makes one instance enough.
+#
+# Tagged and recorded BEFORE the delete is attempted, so that a delete
+# which fails still leaves the instance labelled for the next run's
+# provision stage to retire. The parameter is cleared only once the
+# instance is actually going away.
+#
+# Non-fatal throughout, and deliberately after both of the writes that
+# matter. A failure here costs money, which someone notices; failing the
+# stage after a successful promotion would cost a working promotion.
 OLD_ID="${OLD_HOST%%.*}"
 RETIRED_PARAM="${DIP_RETIRED_ID_PARAM:-/${PROJECT}/db/retired-instance-id}"
-if [ -n "$OLD_ID" ] && [ "$OLD_ID" != "$NEW_ID" ]; then
-  if OLD_ARN=$(aws rds describe-db-instances --db-instance-identifier "$OLD_ID" \
-                 --query 'DBInstances[0].DBInstanceArn' --output text 2>/dev/null); then
-    if aws rds add-tags-to-resource --resource-name "$OLD_ARN" \
-         --tags "Key=dip:role,Value=retired" >/dev/null 2>&1 \
-       && aws ssm put-parameter --name "$RETIRED_PARAM" --value "$OLD_ID" \
-            --type String --overwrite >/dev/null 2>&1; then
-      echo ">>> tagged ${OLD_ID} dip:role=retired; the next run will delete it"
-    else
-      echo "!! could not mark ${OLD_ID} retired -- it will keep running and keep billing." >&2
-      echo "!! Tag it dip:role=retired and set ${RETIRED_PARAM}, or delete it by hand." >&2
-    fi
+KEEP="${DIP_ROLLBACK_KEEP:-1}"
+
+retire_outgoing() {
+  local arn role serving
+  [ -n "$OLD_ID" ] && [ "$OLD_ID" != "$NEW_ID" ] || return 0
+  arn=$(aws rds describe-db-instances --db-instance-identifier "$OLD_ID" \
+          --query 'DBInstances[0].DBInstanceArn' --output text 2>/dev/null) || {
+    echo "    ${OLD_ID} is already gone"; return 0; }
+
+  aws rds add-tags-to-resource --resource-name "$arn" \
+    --tags "Key=dip:role,Value=retired" >/dev/null 2>&1 || {
+      echo "!! could not tag ${OLD_ID} retired; NOT deleting it." >&2
+      echo "!! It keeps running and keeps billing. Delete it by hand." >&2
+      return 0; }
+  aws ssm put-parameter --name "$RETIRED_PARAM" --value "$OLD_ID" \
+    --type String --overwrite >/dev/null 2>&1 || true
+
+  # Read the tag back rather than trusting the write, and check the
+  # pointer regardless of what any tag says. The pointer was moved to
+  # NEW_HOST two steps ago, so this can only fail if something else
+  # moved it back underneath us -- in which case stopping is right.
+  role=$(aws rds list-tags-for-resource --resource-name "$arn" \
+           --query "TagList[?Key=='dip:role'].Value | [0]" --output text 2>/dev/null || echo "")
+  if [ "$role" != "retired" ]; then
+    echo "!! NOT deleting ${OLD_ID}: tag reads '${role}', not 'retired'." >&2
+    return 0
   fi
-fi
+  serving=$(aws ssm get-parameter --name "$PARAM" \
+              --query 'Parameter.Value' --output text 2>/dev/null || echo "")
+  case "$serving" in
+    "${OLD_ID}."*)
+      echo "!! NOT deleting ${OLD_ID}: the pointer names it as SERVING (${serving})." >&2
+      return 0 ;;
+  esac
+
+  if aws rds delete-db-instance --db-instance-identifier "$OLD_ID" \
+       --skip-final-snapshot --delete-automated-backups >/dev/null 2>&1; then
+    aws ssm put-parameter --name "$RETIRED_PARAM" --value "none" \
+      --type String --overwrite >/dev/null 2>&1 || true
+    echo "    ${OLD_ID} deleting (~5 min; nothing waits on it)"
+  else
+    echo "!! could not delete ${OLD_ID}; left tagged retired for the next run." >&2
+  fi
+  return 0
+}
+
+# Keep the newest KEEP rollback snapshots and drop the rest. The
+# identifiers end in a UTC timestamp, so a lexical sort is a
+# chronological one and no date parsing is needed. Run AFTER the
+# promotion is verified, so this run's snapshot -- the newest, and the
+# one a rollback would now use -- is never the one dropped.
+sweep_rollback_snapshots() {
+  local ids total drop
+  ids=$(aws rds describe-db-snapshots --snapshot-type manual \
+          --query "sort(DBSnapshots[?starts_with(DBSnapshotIdentifier,'${PROJECT}-rollback-')].DBSnapshotIdentifier)" \
+          --output text 2>/dev/null | tr '\t' '\n' | grep . || true)
+  total=$(printf '%s\n' "$ids" | grep -c . || true)
+  drop=$(( total - KEEP ))
+  echo "    ${total} rollback snapshot(s); keeping ${KEEP}"
+  [ "$drop" -gt 0 ] || return 0
+  printf '%s\n' "$ids" | head -n "$drop" | while read -r s; do
+    [ -n "$s" ] || continue
+    if aws rds delete-db-snapshot --db-snapshot-identifier "$s" >/dev/null 2>&1; then
+      echo "    dropped ${s}"
+    else
+      echo "!! could not delete ${s}; delete it by hand." >&2
+    fi
+  done
+  return 0
+}
+
+echo ">>> retiring ${OLD_ID}"
+retire_outgoing
+echo ">>> sweeping old rollback snapshots"
+sweep_rollback_snapshots
 
 echo
 echo "Promoted. The API now reads from $NEW_HOST."
-echo "To roll back:  promote-instance.sh $OLD_HOST --yes"
-echo "${OLD_ID} is still running as the rollback target. The next run deletes it,"
-echo "so roll back before then, or snapshot it if you want longer than that."
+echo "${OLD_ID} has been deleted. To roll back, restore this run's snapshot"
+echo "and point the API at it (~15 minutes, and the site stays up meanwhile):"
+echo "  aws rds restore-db-instance-from-db-snapshot \\"
+echo "    --db-instance-identifier ${PROJECT}-pg-rollback \\"
+echo "    --db-snapshot-identifier <the newest ${PROJECT}-rollback-* snapshot> \\"
+echo "    --db-instance-class db.t4g.micro --publicly-accessible --no-multi-az"
+echo "  promote-instance.sh <its endpoint> --yes"

@@ -209,6 +209,29 @@ variable "pipeline_schedule_enabled" {
   default     = true
 }
 
+# One instance, not two. A warm spare bills the same as a worker --
+# ~$14/month at $0.016/hr plus $0.115/GB-mo -- and buying a 90-second
+# rollback instead of a ~15-minute one is not worth doubling the RDS
+# bill on a project with a $20/month ceiling. Stopping the spare is not
+# an alternative: RDS restarts a stopped instance after seven days,
+# which does not reach the next monthly run.
+#
+# So promote deletes the outgoing instance and the rollback point is a
+# snapshot instead. 1 keeps only the newest, which is ~7 GB and sits
+# inside the free backup allowance (100% of provisioned storage, so 20
+# GB here). Each extra is ~$0.70/month beyond that allowance and buys a
+# rollback to a month nobody wants to be serving.
+variable "rollback_snapshots_kept" {
+  description = "How many pipeline rollback snapshots to keep. The newest is always this run's."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.rollback_snapshots_kept >= 1
+    error_message = "Keep at least one: 0 would delete the rollback point this run just created."
+  }
+}
+
 variable "build_instance_class" {
   description = <<-DESC
     Instance class for the throwaway build instance.
