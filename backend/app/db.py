@@ -22,7 +22,19 @@ def open_pool() -> None:
     if _pool is None:
         _pool = ConnectionPool(settings.dsn, min_size=settings.pool_min,
                                max_size=settings.pool_max,
-                               timeout=settings.pool_timeout, open=True)
+                               timeout=settings.pool_timeout, open=True,
+                               # Ping before handing a connection out.
+                               # A pooled connection outlives the request
+                               # that opened it, so anything that closes it
+                               # server-side -- an RDS failover, a restart,
+                               # or the monthly promotion in
+                               # pipeline/swap.sh, which terminates every
+                               # session on the serving database -- leaves a
+                               # dead handle in the pool. Without this the
+                               # next request gets that handle and returns
+                               # 500; measured, not theorised. The check is
+                               # one round-trip inside the VPC.
+                               check=ConnectionPool.check_connection)
 
 
 def close_pool() -> None:
