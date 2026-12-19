@@ -169,9 +169,15 @@ flowchart TD
 (`fullchain-20261218-225433`) took 1h20m and promoted 394,984 county-year summary rows with
 the site serving 200s throughout.
 
-The data engineering figures are unchanged: 1.8M NOAA events, 5,214 FEMA disasters,
-$283.7bn in PA obligations, 96,610 Census rows, and a verify gate that reported
-**140 PASS / 0 FAIL / 0 ERROR / 7 DRIFT** on that run.
+Read back from the serving database: 1,842,546 NOAA storm events, 5,299 FEMA disasters,
+$135.6bn in county-attributable public-assistance obligations, 96,610 Census rows across
+3,247 counties, and a verify gate that reported **140 PASS / 0 FAIL / 0 ERROR / 7 DRIFT**.
+
+> An earlier draft of this line said $283.7bn. That figure is not reproducible from any
+> column: county-grain obligations total $135.6bn, state-grain $150.8bn, and the two are
+> not nested — the state table is *lower* than the county table for 1,312 of the 1,633
+> disasters in both, so they are different program scopes and adding them is wrong. The
+> county figure is the one the API serves.
 
 ### What changed between the design and the build
 
