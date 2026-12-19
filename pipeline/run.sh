@@ -11,6 +11,26 @@
 set -euo pipefail
 
 : "${DIP_LAKE_BUCKET:?DIP_LAKE_BUCKET is required}"
+# When the pipeline builds on its own instance, that instance does not
+# exist yet at deploy time, so PGHOST cannot be baked into the task
+# definition. provision-build-instance.sh records the endpoint in SSM
+# and this reads it back -- ecs:runTask.sync gives one task no way to
+# hand a value to the next.
+#
+# Unset means the older same-instance path, where PGHOST is the serving
+# database and run.sh builds into DIP_BUILD_DB before swapping. That
+# path still works and is still tested; it is just not the one the
+# schedule uses, because it cannot avoid starving the API of I/O.
+if [ -n "${DIP_BUILD_HOST_PARAM:-}" ]; then
+  echo ">>> reading the build endpoint from ${DIP_BUILD_HOST_PARAM}"
+  PGHOST=$(aws ssm get-parameter --name "$DIP_BUILD_HOST_PARAM" \
+             --query 'Parameter.Value' --output text)
+  [ -n "$PGHOST" ] && [ "$PGHOST" != "None" ] || {
+    echo "No endpoint at ${DIP_BUILD_HOST_PARAM}; did provisioning run?" >&2; exit 1; }
+  export PGHOST
+  echo "    building against ${PGHOST}"
+fi
+
 : "${PGHOST:?PGHOST is required}"
 DATA_DIR="${DATA_DIR:-/tmp/datasets}"
 RAW="s3://${DIP_LAKE_BUCKET}/${DIP_RAW_PREFIX:-raw}"

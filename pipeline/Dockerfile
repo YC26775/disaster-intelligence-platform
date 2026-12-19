@@ -43,20 +43,31 @@ https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
 # assertions it runs can never drift apart.
 WORKDIR /opt/dip
 COPY db/ ./db/
+COPY pipeline/entrypoint.sh ./entrypoint.sh
 COPY pipeline/run.sh ./run.sh
 COPY pipeline/swap.sh ./swap.sh
+COPY pipeline/promote-instance.sh ./promote-instance.sh
+COPY pipeline/provision-build-instance.sh ./provision-build-instance.sh
+COPY pipeline/cleanup-build-instance.sh ./cleanup-build-instance.sh
 COPY pipeline/xlsx_to_csv.py ./xlsx_to_csv.py
-RUN chmod +x ./run.sh ./swap.sh ./db/rebuild.sh ./xlsx_to_csv.py
+RUN chmod +x ./entrypoint.sh ./run.sh ./swap.sh ./promote-instance.sh \
+             ./provision-build-instance.sh ./cleanup-build-instance.sh \
+             ./db/rebuild.sh ./xlsx_to_csv.py
 
 # Fail the BUILD if anything run.sh execs is missing, rather than
 # discovering it 84 minutes into a rebuild. That is not hypothetical:
 # swap.sh was added to the repo and not to this file, and the pipeline
 # ran the full load before exiting 127 on the promotion step.
-RUN set -eu; for f in ./run.sh ./swap.sh ./xlsx_to_csv.py ./db/rebuild.sh; do \
+RUN set -eu; for f in ./entrypoint.sh ./run.sh ./swap.sh ./promote-instance.sh \
+                      ./provision-build-instance.sh ./cleanup-build-instance.sh \
+                      ./xlsx_to_csv.py ./db/rebuild.sh; do \
       test -x "$f" || { echo "missing or not executable: $f" >&2; exit 1; }; \
     done; echo "entrypoint files present and executable" 
 
 ENV DIP_TARGET=direct \
     DATA_DIR=/tmp/datasets
 
-ENTRYPOINT ["/opt/dip/run.sh"]
+# Dispatches on the first argument; see pipeline/entrypoint.sh for why
+# the stage cannot be an EntryPoint override.
+ENTRYPOINT ["/opt/dip/entrypoint.sh"]
+CMD ["rebuild"]

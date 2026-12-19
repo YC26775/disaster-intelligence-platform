@@ -137,8 +137,69 @@ data "aws_iam_policy_document" "pipeline_task" {
   # parameter is what `terraform apply` reads, and the Lambda
   # environment is what actually takes effect.
   statement {
-    actions   = ["ssm:GetParameter", "ssm:PutParameter"]
-    resources = [aws_ssm_parameter.db_host.arn]
+    actions = ["ssm:GetParameter", "ssm:PutParameter"]
+    resources = [
+      aws_ssm_parameter.db_host.arn,
+      "arn:aws:ssm:${var.region}:${data.aws_caller_identity.current.account_id}:parameter${local.build_host_param}",
+      "arn:aws:ssm:${var.region}:${data.aws_caller_identity.current.account_id}:parameter${local.build_id_param}",
+    ]
+  }
+
+  # --- build instance lifecycle ---------------------------------------
+  # Reading the source instance's placement, and snapshotting it. The
+  # snapshot is the only action here that touches the SERVING instance,
+  # and it is block-level and incremental.
+  statement {
+    actions = [
+      "rds:DescribeDBInstances",
+      "rds:DescribeDBSnapshots",
+      "rds:ListTagsForResource",
+      "rds:CreateDBSnapshot",
+      "rds:AddTagsToResource",
+    ]
+    resources = [
+      aws_db_instance.main.arn,
+      "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:db:${var.project}-pg-build-*",
+      "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:snapshot:${var.project}-pg-build-*",
+    ]
+  }
+
+  statement {
+    actions = ["rds:RestoreDBInstanceFromDBSnapshot"]
+    resources = [
+      "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:db:${var.project}-pg-build-*",
+      "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:snapshot:${var.project}-pg-build-*",
+      "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:subgrp:*",
+      "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:pg:*",
+    ]
+  }
+
+  # Name scoping alone is not enough here. A promoted instance keeps its
+  # dip-pg-build-<date> name, so after the first promotion the wildcard
+  # below would cover the instance actually serving traffic.
+  #
+  # Hence the tag condition. provision writes dip:role=build;
+  # promote-instance.sh rewrites it to dip:role=serving the moment the
+  # API is pointed at it. So an instance is deletable by this role only
+  # while nothing has ever been served from it -- enforced by IAM, not
+  # by the script that happens to be running.
+  statement {
+    actions = ["rds:DeleteDBInstance"]
+    resources = [
+      "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:db:${var.project}-pg-build-*",
+    ]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceTag/dip:role"
+      values   = ["build"]
+    }
+  }
+
+  statement {
+    actions = ["rds:DeleteDBSnapshot"]
+    resources = [
+      "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:snapshot:${var.project}-pg-build-*",
+    ]
   }
 
   # Scoped to the one function. UpdateFunctionConfiguration can rewrite
@@ -297,6 +358,21 @@ resource "aws_iam_role_policy" "states_logging" {
   })
 }
 
+locals {
+  # Every stage runs the same image with a different entrypoint, so they
+  # share one network configuration.
+  pipeline_network = {
+    AwsvpcConfiguration = {
+      Subnets        = data.aws_subnets.default.ids
+      SecurityGroups = [aws_security_group.pipeline.id]
+      AssignPublicIp = "ENABLED"
+    }
+  }
+
+  build_host_param = "/${var.project}/db/build-host"
+  build_id_param   = "/${var.project}/db/build-instance-id"
+}
+
 resource "aws_sfn_state_machine" "pipeline" {
   name     = "dip-pipeline"
   role_arn = aws_iam_role.states.arn
@@ -323,46 +399,141 @@ resource "aws_sfn_state_machine" "pipeline" {
         }]
         Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Alert" }]
         ResultPath = "$.ingest"
-        Next       = "Rebuild"
+        Next       = "Provision"
+      }
+
+      # --- build on its own instance ---------------------------------
+      # Not on the serving one. Measured 2026-12-18: raising work_mem
+      # cut temp spill from 6,499 MB to 80 MB and the site STILL ran a
+      # 5.2s median with three hard failures, because the contention
+      # only moved from BufFileRead to DataFileRead. One db.t4g.micro
+      # cannot do both jobs, and no amount of tuning changes that.
+      Provision = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::ecs:runTask.sync"
+        Parameters = {
+          Cluster              = aws_ecs_cluster.main.arn
+          TaskDefinition       = aws_ecs_task_definition.rebuild.arn
+          LaunchType           = "FARGATE"
+          NetworkConfiguration = local.pipeline_network
+          Overrides = {
+            ContainerOverrides = [{
+              # Command, not EntryPoint: Step Functions' ECS
+              # integration rejects EntryPoint outright
+              # (SCHEMA_VALIDATION_FAILED), so the image's entrypoint is
+              # a dispatcher and the stage arrives as its argument.
+              Name    = "rebuild"
+              Command = ["provision"]
+              Environment = [
+                # DIP_SOURCE_INSTANCE is deliberately NOT set: the script
+                # derives it from the serving pointer, which after the
+                # first promotion is no longer aws_db_instance.main.
+                { Name = "DIP_BUILD_HOST_PARAM", Value = local.build_host_param },
+                { Name = "DIP_BUILD_ID_PARAM", Value = local.build_id_param },
+                { Name = "DIP_BUILD_INSTANCE_CLASS", Value = var.build_instance_class },
+              ]
+            }]
+          }
+        }
+        # Snapshot plus restore plus boot. Observed ~12 min for 20 GB;
+        # 45 is a ceiling, not an expectation.
+        TimeoutSeconds = 2700
+        Catch          = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Cleanup" }]
+        ResultPath     = "$.provision"
+        Next           = "Rebuild"
       }
 
       Rebuild = {
-        Type = "Task"
-        # .sync, so the state machine blocks until the task exits and
-        # surfaces a non-zero exit code as a failure. Without .sync it
-        # would report success the moment the task was accepted, and a
-        # failed verify gate would look like a clean run.
+        Type     = "Task"
         Resource = "arn:aws:states:::ecs:runTask.sync"
         Parameters = {
-          Cluster        = aws_ecs_cluster.main.arn
-          TaskDefinition = aws_ecs_task_definition.rebuild.arn
-          LaunchType     = "FARGATE"
-          NetworkConfiguration = {
-            AwsvpcConfiguration = {
-              Subnets        = data.aws_subnets.default.ids
-              SecurityGroups = [aws_security_group.pipeline.id]
-              # Required. These are the default VPC's public subnets, so
-              # a public IP is how the task reaches ECR and S3 -- the
-              # alternative is a NAT Gateway at ~$32/month.
-              AssignPublicIp = "ENABLED"
-            }
+          Cluster              = aws_ecs_cluster.main.arn
+          TaskDefinition       = aws_ecs_task_definition.rebuild.arn
+          LaunchType           = "FARGATE"
+          NetworkConfiguration = local.pipeline_network
+          Overrides = {
+            ContainerOverrides = [{
+              Name    = "rebuild"
+              Command = ["rebuild"]
+              Environment = [
+                # PGHOST cannot be baked in: the instance did not exist
+                # when this was deployed. run.sh reads the endpoint
+                # back, because ecs:runTask.sync gives one task no way
+                # to hand a value to the next.
+                { Name = "DIP_BUILD_HOST_PARAM", Value = local.build_host_param },
+                # Empty on purpose. Building into a scratch database and
+                # renaming only earns its keep when the build shares an
+                # instance with the API; here nothing reads this one
+                # until it is promoted, so build straight into it.
+                { Name = "DIP_BUILD_DB", Value = "" },
+              ]
+            }]
           }
         }
-        # A full load is ~85 minutes against db.t4g.micro. Three hours is
-        # the "something is wedged" line, not a target: without it a hung
-        # task would hold the execution open indefinitely, and the .sync
-        # integration stops the task when the state times out.
         TimeoutSeconds = 10800
+        Catch          = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Cleanup" }]
+        ResultPath     = "$.rebuild"
+        Next           = "Promote"
+      }
 
-        # No Retry. A failed rebuild is nearly always a data or logic
-        # problem, and re-running it would just fail again more
-        # expensively -- unlike ingest, where a transient HTTP error is
-        # the likeliest cause. Safety is not the reason: the build runs
-        # in DIP_BUILD_DB and is promoted only on success, so a failed
-        # run leaves the serving database untouched either way.
-        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Alert" }]
-        ResultPath = "$.rebuild"
-        Next       = "Done"
+      # Only reached when rebuild.sh exited 0, which means its own gate
+      # passed: 140 assertions, 0 failures, 0 errors.
+      Promote = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::ecs:runTask.sync"
+        Parameters = {
+          Cluster              = aws_ecs_cluster.main.arn
+          TaskDefinition       = aws_ecs_task_definition.rebuild.arn
+          LaunchType           = "FARGATE"
+          NetworkConfiguration = local.pipeline_network
+          Overrides = {
+            ContainerOverrides = [{
+              Name    = "rebuild"
+              Command = ["promote", "@param:${local.build_host_param}", "--yes"]
+              Environment = [
+                { Name = "DIP_API_HEALTH", Value = "https://${aws_cloudfront_distribution.web.domain_name}/api/health" },
+              ]
+            }]
+          }
+        }
+        TimeoutSeconds = 900
+        Catch          = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Cleanup" }]
+        ResultPath     = "$.promote"
+        Next           = "Done"
+      }
+
+      # Deletes the build instance, and ONLY a build instance -- the
+      # script refuses anything not tagged dip:role=build, and refuses
+      # whatever the API is currently pointed at. Reached on any failure
+      # before the promotion succeeds, which is exactly when the build
+      # has never served traffic.
+      #
+      # The previous SERVING instance is deliberately not touched here.
+      # It is the rollback, and deleting a database that was live ten
+      # minutes ago is not a decision to automate.
+      Cleanup = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::ecs:runTask.sync"
+        Parameters = {
+          Cluster              = aws_ecs_cluster.main.arn
+          TaskDefinition       = aws_ecs_task_definition.rebuild.arn
+          LaunchType           = "FARGATE"
+          NetworkConfiguration = local.pipeline_network
+          Overrides = {
+            ContainerOverrides = [{
+              Name    = "rebuild"
+              Command = ["cleanup"]
+              Environment = [
+                { Name = "DIP_BUILD_ID_PARAM", Value = local.build_id_param },
+              ]
+            }]
+          }
+        }
+        TimeoutSeconds = 900
+        # A cleanup that fails must not swallow the original error.
+        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.cleanupError", Next = "Alert" }]
+        ResultPath = "$.cleanup"
+        Next       = "Alert"
       }
 
       Alert = {

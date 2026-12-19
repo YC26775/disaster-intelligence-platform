@@ -180,3 +180,22 @@ variable "pipeline_schedule_enabled" {
   type        = bool
   default     = false
 }
+
+variable "build_instance_class" {
+  description = <<-DESC
+    Instance class for the throwaway build instance.
+
+    It exists for ~2 hours a month, so this is nearly free to size up:
+    db.t4g.micro is ~$0.016/hr, db.t4g.medium ~$0.065/hr. A whole
+    3-hour run on medium costs about 20 cents.
+
+    Left at micro to keep the first scheduled run comparable with the
+    measurements taken on 2026-12-18 -- 85 minutes, of which 57 were
+    the zone bridge, bottlenecked on DataFileRead against 180MB of
+    shared_buffers. Raising this is the obvious next lever once a run
+    has completed end to end, and unlike every other tuning option it
+    cannot affect the serving instance at all.
+  DESC
+  type        = string
+  default     = "db.t4g.micro"
+}

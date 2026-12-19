@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Delete the build instance after a FAILED run.
+#
+# Only ever called from the state machine's catch path, and only for an
+# instance that never served traffic -- the promotion is the last step,
+# so anything that fails before it leaves a build nobody is reading.
+# That makes this deletion safe in a way that retiring a former serving
+# instance is not, which is why the pipeline does the first and leaves
+# the second to a person.
+#
+# Refuses to delete anything not tagged dip:role=build. The identifier
+# comes out of SSM, and a parameter is a weak thing to delete a database
+# on; the tag is written by provision-build-instance.sh and by nothing
+# else.
+set -euo pipefail
+
+PROJECT="${DIP_PROJECT:-dip}"
+ID_PARAM="${DIP_BUILD_ID_PARAM:-/${PROJECT}/db/build-instance-id}"
+
+BUILD_ID=$(aws ssm get-parameter --name "$ID_PARAM" --query 'Parameter.Value' --output text 2>/dev/null || echo "")
+if [ -z "$BUILD_ID" ] || [ "$BUILD_ID" = "None" ]; then
+  echo "No build instance recorded at ${ID_PARAM}; nothing to clean up."
+  exit 0
+fi
+echo ">>> candidate: ${BUILD_ID}"
+
+if ! ARN=$(aws rds describe-db-instances --db-instance-identifier "$BUILD_ID" \
+             --query 'DBInstances[0].DBInstanceArn' --output text 2>/dev/null); then
+  echo "    already gone."
+  aws ssm put-parameter --name "$ID_PARAM" --value "none" --type String --overwrite >/dev/null
+  exit 0
+fi
+
+ROLE=$(aws rds list-tags-for-resource --resource-name "$ARN" \
+         --query "TagList[?Key=='dip:role'].Value | [0]" --output text 2>/dev/null || echo "")
+if [ "$ROLE" != "build" ]; then
+  echo "REFUSING: ${BUILD_ID} is not tagged dip:role=build (got '${ROLE}')." >&2
+  echo "Delete it by hand if that is really what you want." >&2
+  exit 1
+fi
+
+# Last guard: never delete whatever the API is pointed at, whatever the
+# tags say. Cheap to check and the one mistake that would take the site
+# down rather than merely cost money.
+SERVING=$(aws ssm get-parameter --name "/${PROJECT}/db/serving-host" \
+            --query 'Parameter.Value' --output text 2>/dev/null || echo "")
+case "$SERVING" in
+  "${BUILD_ID}."*)
+    echo "REFUSING: ${BUILD_ID} is the SERVING instance (${SERVING})." >&2
+    echo "A promotion must have succeeded; this is not a failed build." >&2
+    exit 1 ;;
+esac
+
+echo ">>> deleting ${BUILD_ID}"
+aws rds delete-db-instance --db-instance-identifier "$BUILD_ID" \
+  --skip-final-snapshot --delete-automated-backups \
+  --query 'DBInstance.DBInstanceStatus' --output text
+aws ssm put-parameter --name "$ID_PARAM" --value "none" --type String --overwrite >/dev/null
+echo "Deleted. The serving instance was not touched."

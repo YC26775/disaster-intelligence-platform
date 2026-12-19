@@ -21,6 +21,17 @@ set -euo pipefail
 
 NEW_HOST="${1:-}"
 AUTO="${2:-}"
+
+# "@param:/path" resolves from SSM. The pipeline promotes an instance
+# that did not exist when the state machine was written, so it cannot
+# pass a literal endpoint.
+case "$NEW_HOST" in
+  @param:*)
+    NEW_HOST=$(aws ssm get-parameter --name "${NEW_HOST#@param:}" \
+                 --query 'Parameter.Value' --output text)
+    [ -n "$NEW_HOST" ] && [ "$NEW_HOST" != "None" ] || {
+      echo "No endpoint at ${1#@param:}." >&2; exit 1; } ;;
+esac
 PROJECT="${DIP_PROJECT:-dip}"
 PARAM="/${PROJECT}/db/serving-host"
 FN="${PROJECT}-api"
@@ -113,6 +124,20 @@ if [ -n "${DIP_API_HEALTH:-}" ]; then
     sleep 3
   done
   [ "$ok" = "1" ] || echo "!! API did not return a healthy body; check it before trusting this." >&2
+fi
+
+# Re-tag so the instance is no longer deletable by the cleanup role.
+# cleanup-build-instance.sh checks this too, but a script check is a
+# script check: the IAM policy denies rds:DeleteDBInstance unless
+# dip:role is still "build", so once this lands the pipeline CANNOT
+# delete the serving instance regardless of what any script decides.
+NEW_ID="${NEW_HOST%%.*}"
+if ARN=$(aws rds describe-db-instances --db-instance-identifier "$NEW_ID" \
+           --query 'DBInstances[0].DBInstanceArn' --output text 2>/dev/null); then
+  aws rds add-tags-to-resource --resource-name "$ARN" \
+    --tags "Key=dip:role,Value=serving" >/dev/null 2>&1 \
+    && echo ">>> tagged ${NEW_ID} dip:role=serving (no longer deletable by the pipeline)" \
+    || echo "!! could not re-tag ${NEW_ID}; it stays deletable by cleanup. Tag it by hand." >&2
 fi
 
 echo
