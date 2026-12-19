@@ -85,6 +85,24 @@ psql -d postgres -v ON_ERROR_STOP=1 -qc \
 psql -d postgres -v ON_ERROR_STOP=1 -qc "DROP DATABASE IF EXISTS ${DIP_BUILD_DB}" < /dev/null
 psql -d postgres -v ON_ERROR_STOP=1 -qc "CREATE DATABASE ${DIP_BUILD_DB}" < /dev/null
 
+# Raise work_mem for the BUILD database only. The default 4MB suits the
+# API, which does small indexed lookups; it is far too small for an ETL
+# hashing 1.8M events against the county bridge. The 2026-12-18 run
+# spilled 6,499 MB across 1,112 temp files, averaging ~6MB each -- so
+# most of those sorts only just overflowed. That temp-file I/O drove
+# DiskQueueDepth to 8.6 and starved the API of new connections on the
+# shared instance, which is the actual reason a rebuild took the site
+# down even though its DATA was never touched.
+#
+# ALTER DATABASE, not SET: rebuild.sh opens a new psql session per
+# stage, so a session-level SET would not survive. Scoped to the build
+# database, so the serving side keeps its own setting either way.
+#
+# 64MB against 1 GiB of RAM with ~180MB in shared_buffers, for a single
+# ETL session. Not a tuned number -- a starting point to measure.
+psql -d postgres -v ON_ERROR_STOP=1 -qc \
+  "ALTER DATABASE ${DIP_BUILD_DB} SET work_mem = '64MB'" < /dev/null
+
 # rebuild.sh reads PGDATABASE, so point it at the build database. Its
 # exit code is the gate: non-zero means a failed load or a failed
 # assertion, and either way nothing gets promoted.
