@@ -1,0 +1,143 @@
+# =====================================================================
+# Everything that can be checked without touching the account.
+#
+# Runs on every pull request and every push to main. Nothing here
+# deploys and nothing here writes: the terraform job assumes a
+# READ-ONLY role, and plans with -lock=false so a CI run can never
+# block a local apply by holding the state lock.
+# =====================================================================
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Cancel a superseded run rather than paying for both.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: pip install -r backend/requirements.txt
+      - run: python -m pytest -q
+        working-directory: backend
+
+  frontend:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      # `npm run build` runs tsc -b first, so this is the type check and
+      # the build in one. A build that does not compile is a failed CI.
+      - run: npm run build
+        working-directory: frontend
+
+  shell:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # The pipeline scripts delete databases. A typo in one of them is
+      # the most expensive kind of bug this repository can have, and
+      # shellcheck catches the whole unquoted-variable family.
+      - run: sudo apt-get update && sudo apt-get install -y shellcheck
+      # SC2337 is excluded, not fixed, and the reason is written down so
+      # the next person does not have to rediscover it. It flags
+      # `producer | grep -q`, where grep can exit before the producer
+      # finishes and make the pipeline's status racy under pipefail.
+      # Every instance here (8, all in db/rebuild.sh) has a producer
+      # emitting ONE short line -- a psql scalar, or `docker ps` -- which
+      # fits the pipe buffer and completes before grep can exit. The
+      # rewrite to `grep -q t <<< "$(...)"` is mechanical but it edits
+      # the script that builds the database, and that is its own change
+      # with its own verification, not a line in a CI commit.
+      - run: shellcheck -x -S warning -e SC2337 pipeline/*.sh scripts/*.sh db/*.sh
+
+  terraform:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write   # required to mint the OIDC token
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE }}
+          aws-region: us-east-1
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.3
+
+      - run: terraform fmt -check -recursive
+        working-directory: infrastructure
+
+      # backend.hcl is gitignored (it names the state bucket), so the
+      # backend is configured inline here. No profile= : credentials come
+      # from the assumed role.
+      - name: terraform init
+        working-directory: infrastructure
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TFSTATE_BUCKET }}" \
+            -backend-config="key=root/terraform.tfstate" \
+            -backend-config="region=us-east-1" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      - run: terraform validate
+        working-directory: infrastructure
+
+      # -lock=false: this role cannot write the lock object anyway, and a
+      # read-only plan has nothing to serialise against.
+      # profile="": see providers.tf.
+      - name: terraform plan
+        id: plan
+        working-directory: infrastructure
+        env:
+          # Only the two variables with no default, and both are
+          # personal: the alert address and the operator's home IP. The
+          # image tags come from deployed.auto.tfvars, in the repo,
+          # which is why CI plans the same stack a local apply does.
+          TF_VAR_alert_email: ${{ secrets.TF_VAR_ALERT_EMAIL }}
+          TF_VAR_db_allowed_cidr: ${{ secrets.TF_VAR_DB_ALLOWED_CIDR }}
+        run: |
+          terraform plan -input=false -lock=false -no-color \
+            -var 'profile=' | tee /tmp/plan.txt
+          echo "summary=$(grep -E '^(Plan:|No changes)' /tmp/plan.txt | head -1)" >> "$GITHUB_OUTPUT"
+
+      - name: comment the plan on the pull request
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let body = fs.readFileSync('/tmp/plan.txt', 'utf8');
+            const limit = 60000;
+            if (body.length > limit) body = body.slice(-limit);
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: '### terraform plan\n```terraform\n' + body + '\n```'
+            });

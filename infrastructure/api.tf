@@ -145,6 +145,19 @@ resource "aws_lambda_function" "api" {
   image_uri     = "${aws_ecr_repository.api.repository_url}:${var.api_image_tag}"
   architectures = ["arm64"]
 
+  # Deploys go through lambda:UpdateFunctionCode in CI, not through
+  # Terraform, so the live image is something the PIPELINE of deploys
+  # decides -- the same split as aws_ssm_parameter.db_host and the
+  # serving host. Without this, every plan after a deploy would show a
+  # diff and the next apply would roll the API back to whatever
+  # api_image_tag happened to say.
+  #
+  # The variable still seeds the function on first create, and still
+  # names a real tag, so a from-scratch apply brings up working code.
+  lifecycle {
+    ignore_changes = [image_uri]
+  }
+
   # NO reserved_concurrent_executions, and not by choice: this account's
   # TOTAL Lambda concurrency quota is 10 (new accounts get far less than
   # the usual 1000), and AWS refuses any reservation that leaves fewer

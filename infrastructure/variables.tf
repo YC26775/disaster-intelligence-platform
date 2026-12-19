@@ -16,6 +16,14 @@ variable "profile" {
   default     = "dip"
 }
 
+# owner/name. Pins which repository may assume the CI roles; a wildcard
+# here would let any repository on GitHub deploy to this account.
+variable "github_repo" {
+  description = "GitHub repository allowed to assume the CI/CD roles, as owner/name."
+  type        = string
+  default     = "YC26775/disaster-intelligence-platform"
+}
+
 variable "alert_email" {
   description = "Where budget alerts go. Required -- a budget nobody is told about is decoration."
   type        = string

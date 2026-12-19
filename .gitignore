@@ -47,6 +47,11 @@ notes/
 # .terraform.lock.hcl is COMMITTED on purpose -- it pins provider
 # hashes so CI and a laptop resolve the identical provider build.
 *.tfvars
+# ...except the deployed image tags. They are git SHAs, not secrets, and
+# keeping them in the repo is what lets CI plan against the same inputs
+# a local apply uses -- otherwise CI reports a task-definition diff on
+# every run because its only source for the tag is the "latest" default.
+!infrastructure/deployed.auto.tfvars
 !*.tfvars.example
 backend.hcl
 crash.log

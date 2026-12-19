@@ -64,5 +64,11 @@ docker push "$REPO:$TAG"
 echo
 echo "built and pushed: $REPO:$TAG"
 echo
-echo "deploy it with:"
-echo "  terraform -chdir=infrastructure apply -var api_image_tag=$TAG"
+echo "This script is the MANUAL path. On main, .github/workflows/deploy.yml"
+echo "builds and calls lambda:UpdateFunctionCode directly, and api.tf ignores"
+echo "image_uri so that does not fight Terraform. To deploy this build by hand:"
+echo "  aws lambda update-function-code --function-name dip-api \\"
+echo "    --image-uri $REPO:$TAG --profile $PROFILE"
+echo
+echo "Then record it, so a from-scratch apply brings up this image:"
+echo "  infrastructure/deployed.auto.tfvars -> api_image_tag = \"$TAG\""

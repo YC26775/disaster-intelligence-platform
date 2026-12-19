@@ -1,0 +1,200 @@
+# =====================================================================
+# Deploys CODE, never infrastructure.
+#
+# The deploy role can push images, update the API function's code, write
+# the web bucket and invalidate the CDN. It cannot apply Terraform, and
+# there is deliberately no role that can: applying this stack writes
+# IAM, RDS and Secrets Manager, which is admin in all but name. An
+# infrastructure change stays a local apply where a person reads the
+# plan first.
+#
+# The pipeline image is built here but NOT deployed. Its tag is pinned
+# in the ECS task definition, so promoting a new one is a terraform
+# apply -- on purpose. The pipeline is the only component that can
+# destroy data and it runs unattended once a month, so a human reading a
+# plan is the right gate. The apply line is printed in the summary.
+# =====================================================================
+name: deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - "pipeline/**"
+      - "db/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+# Never two deploys at once, and never cancel one midway: a half-pushed
+# image or a half-synced bucket is worse than a queued run.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  api:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      contains(toJSON(github.event.commits.*.modified), 'backend/') ||
+      contains(toJSON(github.event.commits.*.added), 'backend/')
+    # arm64 natively. The Lambda is arm64 and so is the image's base; an
+    # x86 runner would need QEMU and turn a 2-minute build into 20.
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE }}
+          aws-region: us-east-1
+
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+
+      # --provenance=false --sbom=false are REQUIRED, not tidiness.
+      # BuildKit attaches attestations by default, which makes the push
+      # an OCI image INDEX, and Lambda rejects an index outright -- long
+      # after the build and the push both report success.
+      - name: build and push
+        id: build
+        env:
+          REPO: ${{ steps.ecr.outputs.registry }}/dip-api
+        run: |
+          TAG="${GITHUB_SHA::7}"
+          docker build --platform linux/arm64 --provenance=false --sbom=false \
+            -t "$REPO:$TAG" backend
+          docker push "$REPO:$TAG"
+          echo "image=$REPO:$TAG" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      # UpdateFunctionCode, not a terraform apply. Terraform ignores
+      # image_uri for exactly this reason -- see api.tf.
+      - name: update the function
+        run: |
+          aws lambda update-function-code --function-name dip-api \
+            --image-uri '${{ steps.build.outputs.image }}' >/dev/null
+          aws lambda wait function-updated --function-name dip-api
+
+      # A deploy that half-works is worse than one that fails, because
+      # nothing downstream notices. This is the part that notices.
+      - name: smoke test
+        run: |
+          for i in $(seq 1 20); do
+            body=$(curl -s --max-time 10 "${{ vars.SITE_URL }}/api/health" || true)
+            case "$body" in
+              *'"status":"ok"'*) echo "$body"; exit 0 ;;
+            esac
+            sleep 3
+          done
+          echo "the API did not come back healthy after the deploy" >&2
+          exit 1
+
+      - run: |
+          echo "Deployed \`${{ steps.build.outputs.tag }}\` to dip-api." >> "$GITHUB_STEP_SUMMARY"
+
+  web:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      contains(toJSON(github.event.commits.*.modified), 'frontend/') ||
+      contains(toJSON(github.event.commits.*.added), 'frontend/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE }}
+          aws-region: us-east-1
+
+      # Cache headers are the whole point, and the order matters.
+      # Vite content-hashes asset filenames, so their contents can never
+      # change under a given name: cache them for a year. index.html is
+      # NOT hashed -- it is the file naming which hashed chunks to load
+      # -- so caching it would make the deploy invisible.
+      #
+      # Assets go up BEFORE index.html, so there is no moment when the
+      # live index.html names a chunk that is not in the bucket. No
+      # --delete: a visitor who loaded the old index.html a second ago
+      # still needs the old chunks.
+      - name: publish
+        run: |
+          aws s3 sync frontend/dist/assets "s3://${{ vars.WEB_BUCKET }}/assets" \
+            --cache-control "public, max-age=31536000, immutable" \
+            --exclude ".DS_Store" --no-progress
+          aws s3 cp frontend/dist/index.html "s3://${{ vars.WEB_BUCKET }}/index.html" \
+            --cache-control "no-cache, must-revalidate" \
+            --content-type "text/html; charset=utf-8" --no-progress
+
+      # Only index.html. Everything else is content-hashed, so new assets
+      # have new names and were never cached under them. The SPA router
+      # function rewrites every route to /index.html.
+      - name: invalidate
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id "${{ vars.CF_DISTRIBUTION_ID }}" \
+            --paths /index.html --query 'Invalidation.Id' --output text
+
+  pipeline-image:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      contains(toJSON(github.event.commits.*.modified), 'pipeline/') ||
+      contains(toJSON(github.event.commits.*.modified), 'db/') ||
+      contains(toJSON(github.event.commits.*.added), 'pipeline/') ||
+      contains(toJSON(github.event.commits.*.added), 'db/')
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE }}
+          aws-region: us-east-1
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+
+      - name: build and push
+        id: build
+        env:
+          REPO: ${{ steps.ecr.outputs.registry }}/dip-pipeline
+        run: |
+          TAG="${GITHUB_SHA::7}"
+          docker build --platform linux/arm64 --provenance=false --sbom=false \
+            -f pipeline/Dockerfile -t "$REPO:$TAG" .
+          docker push "$REPO:$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      # Built, pushed, and deliberately not deployed -- see the header.
+      - run: |
+          {
+            echo "### pipeline image built, not deployed"
+            echo
+            echo "Pushed \`dip-pipeline:${{ steps.build.outputs.tag }}\`. The ECS task"
+            echo "definition still pins the previous tag. To promote it:"
+            echo
+            echo '```'
+            echo "terraform -chdir=infrastructure apply -var pipeline_image_tag=${{ steps.build.outputs.tag }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

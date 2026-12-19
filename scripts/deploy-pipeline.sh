@@ -33,4 +33,10 @@ docker push "$REPO:$TAG"
 
 echo
 echo "built and pushed: $REPO:$TAG"
-echo "  terraform -chdir=infrastructure apply -var pipeline_image_tag=$TAG"
+echo
+echo "The ECS task definition pins the tag, so promoting it is a deliberate"
+echo "apply -- the pipeline is the only component that can destroy data and it"
+echo "runs unattended. Set it in infrastructure/deployed.auto.tfvars:"
+echo "  pipeline_image_tag = \"$TAG\""
+echo "then:"
+echo "  terraform -chdir=infrastructure apply"
