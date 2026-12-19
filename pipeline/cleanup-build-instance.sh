@@ -64,4 +64,17 @@ aws ssm put-parameter --name "$ID_PARAM" --value "none" --type String --overwrit
 HOST_PARAM="${DIP_BUILD_HOST_PARAM:-/${PROJECT}/db/build-host}"
 aws ssm put-parameter --name "$HOST_PARAM" --value "none" --type String --overwrite >/dev/null 2>&1 || true
 
+# The seed snapshot, if provision died between taking it and deleting
+# it. Provision names it after the instance, so cleanup can find it
+# without another parameter. A snapshot is only ~$1/month against the
+# instance's ~$14, but a scheduled run that fails every month would
+# stack them up with nobody looking. Non-fatal and not found is normal:
+# a successful provision has already deleted it.
+SNAP="${BUILD_ID}-seed"
+if aws rds describe-db-snapshots --db-snapshot-identifier "$SNAP" >/dev/null 2>&1; then
+  aws rds delete-db-snapshot --db-snapshot-identifier "$SNAP" >/dev/null 2>&1 \
+    && echo "    also deleted the orphaned seed snapshot ${SNAP}" \
+    || echo "!! could not delete seed snapshot ${SNAP}; delete it by hand." >&2
+fi
+
 echo "Deleted. The serving instance was not touched."

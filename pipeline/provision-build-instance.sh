@@ -135,6 +135,22 @@ EOF
   echo "Could not read placement from ${SOURCE_ID}; does it still exist?" >&2; exit 1; }
 echo "    subnet-group=${SUBNET_GROUP} param-group=${PARAM_GROUP} sg=${SG}"
 
+# --- claim the identifier before creating anything --------------------
+# Written here, not after the restore succeeds, because cleanup deletes
+# by identifier and can only clean up what it can name. A failure
+# between the restore call and the wait finishing would otherwise leave
+# a real instance running with the parameter still naming LAST run's --
+# an orphan at ~$14/month that nothing is coming back for, while
+# cleanup refuses on a stale name and sends an alert about the wrong
+# instance.
+#
+# build-host goes to "none" in the same breath: the endpoint is not
+# known yet, and a stale one is something a later stage might believe.
+ID_PARAM="${DIP_BUILD_ID_PARAM:-/${PROJECT}/db/build-instance-id}"
+aws ssm put-parameter --name "$ID_PARAM" --value "$BUILD_ID" --type String --overwrite >/dev/null
+aws ssm put-parameter --name "$OUT_PARAM" --value "none" --type String --overwrite >/dev/null
+echo "    claimed ${BUILD_ID} at ${ID_PARAM}"
+
 SNAP="${BUILD_ID}-seed"
 echo ">>> snapshotting ${SOURCE_ID} as ${SNAP}"
 # Also a point-in-time restore point taken immediately before the run,
@@ -171,12 +187,9 @@ echo "    ${ENDPOINT}"
 aws rds delete-db-snapshot --db-snapshot-identifier "$SNAP" >/dev/null || \
   echo "    (could not delete seed snapshot ${SNAP}; harmless, delete it by hand)"
 
+# The endpoint, now that there is one. The identifier was claimed before
+# the restore; see above.
 aws ssm put-parameter --name "$OUT_PARAM" --value "$ENDPOINT" --type String --overwrite >/dev/null
-
-# The identifier as well as the endpoint: cleanup deletes by identifier,
-# and an orphaned db.t4g.micro is ~$12/month that nobody is watching.
-ID_PARAM="${DIP_BUILD_ID_PARAM:-/${PROJECT}/db/build-instance-id}"
-aws ssm put-parameter --name "$ID_PARAM" --value "$BUILD_ID" --type String --overwrite >/dev/null
 
 echo
 echo "Build instance ready. Endpoint at ${OUT_PARAM}, identifier at ${ID_PARAM}."

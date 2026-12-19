@@ -180,22 +180,33 @@ variable "db_build_name" {
 
 variable "pipeline_schedule_enabled" {
   description = <<-DESC
-    Whether the monthly pipeline fires on its own.
+    Whether the monthly pipeline fires on its own. 07:00 UTC on the 3rd.
 
-    DISABLED as of 2026-12-18. Rebuild-then-swap isolates the DATA --
-    the serving database is untouched until the gate passes -- but it
-    does nothing about I/O. Build and serve share one db.t4g.micro, and
-    a live run drove DiskQueueDepth to 8.6 while CPU sat at 8%. New
+    Disabled 2026-12-18, re-enabled 2026-12-19.
+
+    It was disabled because rebuild-then-swap isolates the DATA -- the
+    serving database is untouched until the gate passes -- and does
+    nothing about I/O. Build and serve shared one db.t4g.micro, and a
+    live run drove DiskQueueDepth to 8.6 while CPU sat at 8%. New
     connections stopped completing inside the API's 5s pool timeout and
-    the site returned 500s for as long as the rebuild ran. Stopping the
-    task brought it back in 30 seconds.
+    the site returned 500s for as long as the rebuild ran. Raising
+    work_mem cut temp spill from 6,499 MB to 80 MB and did NOT fix it:
+    the contention moved from BufFileRead to DataFileRead and the median
+    stayed at 5.2s. Isolating the data was never the problem.
 
-    Re-enable once the build no longer starves the serving database:
-    raise work_mem so the big joins stop spilling to temp files, or move
-    the build off this instance.
+    What fixed it was giving the build its own instance. Measured on the
+    first full chain, 2026-12-18/19: four stages in 1h20m, the site at a
+    0.27s median across 80 probes with zero non-200s, and a promotion
+    that moved the API to fresh data in 90 seconds. The only contact
+    with the serving instance is the opening snapshot, which cost a
+    DiskQueueDepth of 2.74.
+
+    Safe to leave alone because a run now cleans up after itself: promote
+    retires the instance it replaced and the next run deletes it, so the
+    count stays at two rather than growing by one a month.
   DESC
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "build_instance_class" {
