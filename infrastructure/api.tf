@@ -112,7 +112,11 @@ locals {
   # is signed locally with SigV4, so it needs no network call and no
   # endpoint, and no password would exist anywhere.
   db_env = {
-    DIP_DB_HOST     = aws_db_instance.main.address
+    # Not aws_db_instance.main.address: see aws_ssm_parameter.db_host.
+    # Updating this variable is also what ENDS a promotion -- a Lambda
+    # configuration update drains the warm execution environments, so
+    # nothing keeps a pooled connection open to the old instance.
+    DIP_DB_HOST     = nonsensitive(data.aws_ssm_parameter.db_host.value)
     DIP_DB_PORT     = tostring(aws_db_instance.main.port)
     DIP_DB_NAME     = var.db_name
     DIP_DB_USER     = var.db_username

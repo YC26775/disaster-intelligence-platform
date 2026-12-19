@@ -130,6 +130,27 @@ data "aws_iam_policy_document" "pipeline_task" {
     actions   = ["s3:ListBucket"]
     resources = [aws_s3_bucket.lake.arn]
   }
+
+  # --- promotion ------------------------------------------------------
+  # pipeline/promote-instance.sh hands the API from one RDS instance to
+  # another. Both writes are needed and neither is sufficient alone: the
+  # parameter is what `terraform apply` reads, and the Lambda
+  # environment is what actually takes effect.
+  statement {
+    actions   = ["ssm:GetParameter", "ssm:PutParameter"]
+    resources = [aws_ssm_parameter.db_host.arn]
+  }
+
+  # Scoped to the one function. UpdateFunctionConfiguration can rewrite
+  # any environment variable it is given, the database password
+  # included, so this must never be a wildcard.
+  statement {
+    actions = [
+      "lambda:GetFunctionConfiguration",
+      "lambda:UpdateFunctionConfiguration",
+    ]
+    resources = [aws_lambda_function.api.arn]
+  }
 }
 
 resource "aws_iam_role_policy" "pipeline_task" {

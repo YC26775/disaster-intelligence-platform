@@ -145,3 +145,37 @@ resource "aws_db_instance" "main" {
 
   tags = { Name = "${var.project}-serving-db" }
 }
+
+# --- which instance is serving ----------------------------------------
+# Promotion replaces the serving INSTANCE, not just its contents: an ETL
+# and the API cannot share one db.t4g.micro (measured 2026-12-18 --
+# 6,499 MB of temp spill fixed, and the site still ran a 5.2s median
+# because both ended up competing on DataFileRead). So the build runs on
+# its own instance and the API is pointed at it afterwards.
+#
+# That makes the serving host something the PIPELINE decides, not
+# something Terraform computes. Hence a parameter Terraform seeds once
+# and then only reads: ignore_changes keeps apply from dragging the host
+# back to whichever instance aws_db_instance.main happens to be, and the
+# data source below means a plan after a promotion is still clean.
+#
+# Not a Route 53 CNAME, which is the more usual alias for this. The DSN
+# in backend/app/config.py sets no sslmode, so libpq uses "prefer":
+# encrypted, hostname unverified. An alias works fine today, but it
+# would foreclose moving to verify-full later -- the RDS certificate
+# covers *.car4kckg0cga.us-east-1.rds.amazonaws.com and would not cover
+# the alias. Keeping real endpoints leaves that door open.
+resource "aws_ssm_parameter" "db_host" {
+  name        = "/${var.project}/db/serving-host"
+  description = "Endpoint of the instance currently serving the API. Written by the pipeline on promotion."
+  type        = "String"
+  value       = aws_db_instance.main.address
+
+  lifecycle {
+    ignore_changes = [value]
+  }
+}
+
+data "aws_ssm_parameter" "db_host" {
+  name = aws_ssm_parameter.db_host.name
+}
