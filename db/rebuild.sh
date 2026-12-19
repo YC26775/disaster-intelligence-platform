@@ -416,14 +416,27 @@ verify_one() { $PG -f - < "$1"; }
   fi
 } 2>&1 | tee "$VERIFY_LOG"
 
-n_fail=$(grep -cE '\bFAIL\b'  "$VERIFY_LOG" || true)
-n_err=$( grep -cE 'ERROR:'    "$VERIFY_LOG" || true)
-n_pass=$(grep -cE '\bPASS\b'  "$VERIFY_LOG" || true)
+n_fail=$( grep -cE '\bFAIL\b'  "$VERIFY_LOG" || true)
+n_err=$(  grep -cE 'ERROR:'    "$VERIFY_LOG" || true)
+n_pass=$( grep -cE '\bPASS\b'  "$VERIFY_LOG" || true)
+# DRIFT is a count that no longer matches the vintage it was pinned to.
+# It is NOT a defect: FEMA declares new disasters and NOAA re-issues event
+# files, so these move on their own. They are reported loudly and
+# deliberately do not gate -- otherwise every monthly refresh would fail
+# while every relational assertion passed. See db/verify/fema.sql.
+n_drift=$(grep -cE '\bDRIFT\b' "$VERIFY_LOG" || true)
 
 echo
+if [ "$n_drift" -gt 0 ]; then
+  echo "DRIFT -- ${n_drift} pinned count(s) no longer match the 2026-03 snapshot:"
+  grep -E '\bDRIFT\b' "$VERIFY_LOG" | sed 's/^/    /'
+  echo "  Expected on a refresh. Update the literals once you have looked."
+  echo
+fi
+
 if [ "$n_fail" -gt 0 ] || [ "$n_err" -gt 0 ]; then
   echo "VERIFICATION FAILED -- ${n_fail} FAIL row(s), ${n_err} SQL error(s), ${n_pass} passing."
   echo "Search the output above for 'FAIL' and 'ERROR:'. The load is NOT trustworthy."
   exit 1
 fi
-echo "Done. ${n_pass} assertions PASS, 0 failures, 0 errors."
+echo "Done. ${n_pass} assertions PASS, 0 failures, 0 errors, ${n_drift} drift."

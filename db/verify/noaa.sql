@@ -421,18 +421,29 @@ cls AS (
            count(*) AS bridge_rows
     FROM gap GROUP BY 1
 )
+-- Split: the CLASS and the COUNTY COUNT are the structural claim --
+-- exactly three causes, over a fixed set of counties -- and that gates
+-- the build. bridge_rows counts EVENTS on those counties, which grows
+-- with every NOAA re-issue, so it only reports.
 SELECT gap_class, counties, min_yr, max_yr, bridge_rows,
-       CASE WHEN (gap_class,counties,bridge_rows) IN (
-                 ('A island areas',    4,  481),
-                 ('B CT legacy 2020+', 8, 1466),
-                 ('C pre-creation',    2,  151))
-            THEN 'PASS' ELSE 'FAIL' END AS result
+       CASE WHEN (gap_class,counties) IN (
+                 ('A island areas',    4),
+                 ('B CT legacy 2020+', 8),
+                 ('C pre-creation',    2))
+            THEN 'PASS' ELSE 'FAIL' END AS result,
+       CASE WHEN (gap_class,bridge_rows) IN (
+                 ('A island areas',    481),
+                 ('B CT legacy 2020+', 1466),
+                 ('C pre-creation',    151))
+            THEN 'PASS' ELSE 'DRIFT' END AS rows_vs_2026_03
 FROM cls ORDER BY gap_class;
 
-\echo '--- 28b. no FOURTH cause has appeared, and the total has not grown ---'
+\echo '--- 28b. PINNED: total rows without population, 2098 at 2026-03 ---'
+-- "No fourth cause" is asserted by 28 above, which gates. This is the
+-- magnitude, which moves with the event data.
 SELECT count(*) FILTER (WHERE d.fips IS NULL) AS rows_without_population,
        CASE WHEN count(*) FILTER (WHERE d.fips IS NULL) = 2098
-            THEN 'PASS' ELSE 'FAIL' END AS result
+            THEN 'PASS' ELSE 'DRIFT' END AS result
 FROM storm_event_county b
 JOIN storm_event e ON e.eventid = b.eventid
 LEFT JOIN countydemographic d
@@ -444,12 +455,16 @@ WHERE EXTRACT(YEAR FROM e.begindatetime) BETWEEN 1996 AND 2025;
 \echo '    receive none. WHERE NOT ishistorical therefore erases Connecticut'
 \echo '    from every ranking. Asserted so the day a town->region bridge lands'
 \echo '    and this stops being true, the build says so.'
+-- The structural claim is the ZERO: not one event reaches a planning
+-- region. That gates. How many sit on the legacy counties grows with
+-- the event data, so it reports separately.
 SELECT
     count(DISTINCT b.eventid) FILTER (WHERE c.ishistorical)     AS events_on_legacy_counties,
     count(DISTINCT b.eventid) FILTER (WHERE NOT c.ishistorical) AS events_on_planning_regions,
     CASE WHEN count(DISTINCT b.eventid) FILTER (WHERE NOT c.ishistorical) = 0
-          AND count(DISTINCT b.eventid) FILTER (WHERE c.ishistorical) = 6542
-         THEN 'PASS' ELSE 'FAIL' END AS result
+         THEN 'PASS' ELSE 'FAIL' END AS result,
+    CASE WHEN count(DISTINCT b.eventid) FILTER (WHERE c.ishistorical) = 6542
+         THEN 'PASS' ELSE 'DRIFT' END AS legacy_count_vs_2026_03
 FROM storm_event_county b
 JOIN county c ON c.fips = b.fips
 WHERE c.statecode = 'CT';

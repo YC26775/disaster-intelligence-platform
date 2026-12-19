@@ -1,23 +1,44 @@
 -- =====================================================================
 -- verify_fema.sql -- acceptance tests. Run after load_fema.sql.
--- Every row below should print PASS.
+--
+-- Two kinds of row appear below.
+--   PASS/FAIL  gates the build. These compare computed values to each
+--              other and hold at any data vintage.
+--   PASS/DRIFT reports only. These compare a count to a literal taken
+--              on a specific day, so they move whenever FEMA declares a
+--              new disaster. A DRIFT row is information, not a defect;
+--              rebuild.sh prints it and keeps going.
 -- =====================================================================
 
-\echo '=== Row counts + full reconciliation to the raw table ==='
+\echo '=== PINNED: row counts against the 2026-03 snapshot ==='
+-- Pinned to a vintage on purpose: these are the numbers to eyeball when
+-- the monthly run reports movement. They do NOT gate -- see the
+-- relational reconciliation below for that.
 SELECT 'femadisaster'          AS tbl, count(*) AS actual, 5214  AS expected,
-       CASE WHEN count(*)=5214  THEN 'PASS' ELSE 'FAIL' END AS result FROM femadisaster
+       CASE WHEN count(*)=5214  THEN 'PASS' ELSE 'DRIFT' END AS result FROM femadisaster
 UNION ALL SELECT 'femacountydesignation', count(*), 67570,
-       CASE WHEN count(*)=67570 THEN 'PASS' ELSE 'FAIL' END FROM femacountydesignation
+       CASE WHEN count(*)=67570 THEN 'PASS' ELSE 'DRIFT' END FROM femacountydesignation
 UNION ALL SELECT 'femaareadesignation',   count(*), 1598,
-       CASE WHEN count(*)=1598  THEN 'PASS' ELSE 'FAIL' END FROM femaareadesignation
+       CASE WHEN count(*)=1598  THEN 'PASS' ELSE 'DRIFT' END FROM femaareadesignation
 -- 83, not 349: seeding the 13 island-area county-equivalents recovered 266
 -- designations. What remains is out of scope by design -- MH/FM/PW are
 -- sovereign nations, and MP 69010 is a territory-wide aggregate that would
 -- double-count CNMI.
 UNION ALL SELECT 'reject_rows (FEMA)',    count(*), 83,
-       CASE WHEN count(*)=83    THEN 'PASS' ELSE 'FAIL' END FROM etl.reject_rows WHERE sourcesystem='FEMA';
+       CASE WHEN count(*)=83    THEN 'PASS' ELSE 'DRIFT' END FROM etl.reject_rows WHERE sourcesystem='FEMA';
 
-\echo '=== Nothing lost: curated + rejects + collapse = 70,088 raw rows ==='
+\echo '=== GATE: every statewide raw row became an area designation ==='
+-- Relational, so it holds at any vintage. Declarations with
+-- fipsCountyCode '000' are statewide and must land in
+-- femaareadesignation; none of them is ever rejected, so the two counts
+-- are equal or something was dropped on the floor.
+SELECT (SELECT count(*) FROM raw.fema_declarations WHERE fips_county_code='000') AS raw_statewide,
+       (SELECT count(*) FROM femaareadesignation)                                AS area_designations,
+       CASE WHEN (SELECT count(*) FROM raw.fema_declarations WHERE fips_county_code='000')
+                 = (SELECT count(*) FROM femaareadesignation)
+            THEN 'PASS' ELSE 'FAIL' END AS result;
+
+\echo '=== PINNED: curated + rejects + collapse accounts for every raw row ==='
 SELECT (SELECT count(*) FROM raw.fema_declarations)                                   AS raw_rows,
        (SELECT count(*) FROM raw.fema_declarations WHERE fips_county_code<>'000')
          - (SELECT count(*) FROM etl.reject_rows WHERE sourcesystem='FEMA')
@@ -42,11 +63,14 @@ FROM femacountydesignation d JOIN countyfipscrosswalk x ON x.rawfips = d.fips;
 SELECT d.fips, count(*) AS n_disasters FROM femacountydesignation d
 WHERE d.fips IN ('46102','02158','12086','51019','51005') GROUP BY 1 ORDER BY 1;
 
-\echo '=== areakind split: 464 statewide / 1,134 sub_state ==='
+\echo '=== PINNED: areakind split, 464 statewide / 1,134 sub_state at 2026-03 ==='
+-- Both counts grow with new declarations. That only the TWO kinds exist
+-- is the structural claim, and the areakind CHECK constraint in
+-- migration 012 enforces it -- no assertion needed here.
 SELECT areakind, count(*) AS n,
        CASE WHEN (areakind='statewide' AND count(*)=464)
               OR (areakind='sub_state' AND count(*)=1134)
-            THEN 'PASS' ELSE 'FAIL' END AS result
+            THEN 'PASS' ELSE 'DRIFT' END AS result
 FROM femaareadesignation GROUP BY 1 ORDER BY 1;
 
 \echo '=== Quarantine: sovereign nations + the CNMI aggregate code, by design ==='
