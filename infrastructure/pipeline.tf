@@ -308,7 +308,18 @@ resource "aws_ecs_task_definition" "rebuild" {
       # promotes to this one only on success -- see pipeline/swap.sh.
       { name = "PGDATABASE", value = var.db_name },
       { name = "DIP_BUILD_DB", value = var.db_build_name },
-      { name = "PGSSLMODE", value = "require" },
+      # verify-full, not require. "require" promises to use TLS and
+      # then trusts whatever certificate is presented, which against a
+      # publicly-resolvable endpoint is a promise about the link and
+      # nothing about the peer. The CA bundle is baked into the image
+      # at /opt/rds-ca.pem by pipeline/Dockerfile.
+      #
+      # Safe across promotions because the pipeline connects by real
+      # RDS endpoint, never an alias, so the certificate matches. The
+      # build instance is in the same region and covered by the same
+      # wildcard.
+      { name = "PGSSLMODE", value = "verify-full" },
+      { name = "PGSSLROOTCERT", value = "/opt/rds-ca.pem" },
       { name = "DIP_LAKE_BUCKET", value = aws_s3_bucket.lake.id },
       { name = "DATA_DIR", value = "/tmp/datasets" },
     ]

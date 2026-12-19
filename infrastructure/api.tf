@@ -134,6 +134,19 @@ locals {
     # and it stays correct if the quota is ever raised.
     DIP_POOL_MIN = "1"
     DIP_POOL_MAX = "1"
+
+    # Verify the certificate, not merely use one. libpq defaults to
+    # "prefer", which encrypts and then trusts whatever it is handed;
+    # the bundle is baked into the image by backend/Dockerfile. This
+    # works only because DIP_DB_HOST is the real RDS endpoint rather
+    # than a CNAME -- see the note on aws_ssm_parameter.db_host, which
+    # chose that deliberately to keep this door open.
+    DIP_DB_SSLMODE     = "verify-full"
+    DIP_DB_SSLROOTCERT = "/opt/rds-ca.pem"
+
+    # A query that hangs also holds one of 79 connections for as long as
+    # it hangs. On 2026-12-18 requests ran to API Gateway's 30s ceiling.
+    DIP_STATEMENT_TIMEOUT_MS = "15000"
   }
 }
 

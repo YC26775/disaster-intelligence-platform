@@ -12,6 +12,18 @@
 # no emulation in the build either.
 FROM public.ecr.aws/lambda/python:3.13-arm64
 
+# The RDS certificate authorities, so the client can verify WHICH
+# database it reached and not merely that the link is encrypted. Fetched
+# at build time rather than committed: it is 114 public certificates
+# that AWS rotates on its own schedule, and a copy in git would be a
+# copy that quietly goes stale. ADD takes the URL directly, so no curl
+# is needed in the final image.
+#
+# Used by sslrootcert in backend/app/config.py, which only verifies when
+# DIP_DB_SSLMODE asks it to -- so a local run against docker-compose,
+# which serves no certificate at all, is unaffected.
+ADD --chmod=0644 https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /opt/rds-ca.pem
+
 # Dependencies first, in their own layer: application code changes on
 # every deploy, the dependency set almost never does, so this layer stays
 # in the cache and the push after a code change is small.

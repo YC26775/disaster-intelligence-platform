@@ -39,6 +39,28 @@ SELECT (SELECT count(*) FROM raw.fema_declarations WHERE fips_county_code='000')
             THEN 'PASS' ELSE 'FAIL' END AS result;
 
 \echo '=== PINNED: curated + rejects + collapse accounts for every raw row ==='
+-- DRIFT, not FAIL, for the same reason as the pinned counts at the top
+-- of this file: 837 is a vintage number, not an invariant. It is the
+-- count of non-statewide raw rows absorbed when duplicate
+-- (disaster, county) pairs collapse to one designation, and it holds
+-- only while FEMA leaves the historical backlog alone. The 2026-12
+-- refresh grew femacountydesignation from 67,570 to 68,159 and this
+-- number survived by luck of which rows moved, not by construction.
+--
+-- It gated before. A FAIL here aborts the rebuild (db/rebuild.sh exits
+-- 1 on any FAIL row), which means an amended historical declaration --
+-- a cosmetic change -- would have stopped the monthly run from
+-- promoting at all. The relational GATE directly above still gates,
+-- and still catches anything genuinely lost: it is the assertion with
+-- content, since given statewide = area_designations the identity
+-- below reduces to collapse = 837 and nothing more.
+--
+-- A stronger relational form is possible -- assert the collapse is
+-- exactly deduplication -- but it needs the reject/duplicate overlap
+-- modelled properly: distinct (disaster, county) pairs among
+-- non-statewide raw rows is 68,256, and 68,256 - 83 rejects is still
+-- 14 away from the 68,159 designations. Left for someone who knows
+-- which 14 those are.
 SELECT (SELECT count(*) FROM raw.fema_declarations)                                   AS raw_rows,
        (SELECT count(*) FROM raw.fema_declarations WHERE fips_county_code<>'000')
          - (SELECT count(*) FROM etl.reject_rows WHERE sourcesystem='FEMA')
@@ -48,7 +70,7 @@ SELECT (SELECT count(*) FROM raw.fema_declarations)                             
                + (SELECT count(*) FROM femaareadesignation)
                + (SELECT count(*) FROM etl.reject_rows WHERE sourcesystem='FEMA')
                + 837
-            THEN 'PASS' ELSE 'FAIL' END AS result;
+            THEN 'PASS' ELSE 'DRIFT' END AS result;
 
 \echo '=== Every raw disaster survived dedup ==='
 SELECT CASE WHEN (SELECT count(DISTINCT disaster_number) FROM raw.fema_declarations)

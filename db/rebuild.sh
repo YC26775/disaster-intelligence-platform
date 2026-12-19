@@ -47,7 +47,15 @@ case "$DIP_TARGET" in
     # RDS enforces rds.force_ssl, and psql would otherwise happily try
     # plaintext first; requiring it up front turns a confusing mid-run
     # failure into an immediate one.
+    #
+    # The pipeline task overrides both of these with verify-full and the
+    # CA bundle baked into its image. "require" stays the DEFAULT rather
+    # than the value, because this script also runs from a laptop
+    # against a host that may have no bundle on disk, and a default that
+    # cannot be satisfied would break the local path to harden the
+    # remote one.
     export PGSSLMODE="${PGSSLMODE:-require}"
+    [ -n "${PGSSLROOTCERT:-}" ] && export PGSSLROOTCERT
     export PGDATABASE="${PGDATABASE:-$DB}"
     export PGUSER="${PGUSER:-$DBUSER}"
     PG="psql"

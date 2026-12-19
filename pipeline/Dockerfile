@@ -16,6 +16,18 @@ FROM public.ecr.aws/docker/library/debian:bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
 
+# The RDS certificate authorities, so the client can verify WHICH
+# database it reached and not merely that the link is encrypted. Fetched
+# at build time rather than committed: it is 114 public certificates
+# that AWS rotates on its own schedule, and a copy in git would be a
+# copy that quietly goes stale. ADD takes the URL directly, so no curl
+# is needed in the final image.
+#
+# Used via PGSSLROOTCERT, which the task definition sets alongside
+# PGSSLMODE=verify-full. db/rebuild.sh leaves both alone when they are
+# already set, so a laptop run against docker-compose is unaffected.
+ADD --chmod=0644 https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /opt/rds-ca.pem
+
 # postgresql-client-16 from PGDG, not Debian's own package, which is 15.
 # RDS runs 16.16, and while psql is tolerant across majors, pinning the
 # client to the server's major is the difference between "probably fine"
