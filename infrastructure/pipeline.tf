@@ -142,6 +142,7 @@ data "aws_iam_policy_document" "pipeline_task" {
       aws_ssm_parameter.db_host.arn,
       "arn:aws:ssm:${var.region}:${data.aws_caller_identity.current.account_id}:parameter${local.build_host_param}",
       "arn:aws:ssm:${var.region}:${data.aws_caller_identity.current.account_id}:parameter${local.build_id_param}",
+      "arn:aws:ssm:${var.region}:${data.aws_caller_identity.current.account_id}:parameter${local.retired_id_param}",
     ]
   }
 
@@ -191,10 +192,16 @@ data "aws_iam_policy_document" "pipeline_task" {
     resources = [
       "arn:aws:rds:${var.region}:${data.aws_caller_identity.current.account_id}:db:${var.project}-pg-build-*",
     ]
+    # "build" is a failed run's instance, deleted by cleanup; "retired"
+    # is last month's serving instance, deleted by the next run's
+    # provision. Neither value is ever "serving", so the instance the
+    # API is actually pointed at stays undeletable by this role no
+    # matter what a script decides -- which is the point of putting the
+    # guard in IAM and not only in bash.
     condition {
       test     = "StringEquals"
       variable = "aws:ResourceTag/dip:role"
-      values   = ["build"]
+      values   = ["build", "retired"]
     }
   }
 
@@ -378,6 +385,10 @@ locals {
 
   build_host_param = "/${var.project}/db/build-host"
   build_id_param   = "/${var.project}/db/build-instance-id"
+  # Written by promote (the instance it just replaced), read by the NEXT
+  # run's provision stage, which deletes it. Without this the pipeline
+  # would add an instance a month and never remove one.
+  retired_id_param = "/${var.project}/db/retired-instance-id"
 }
 
 resource "aws_sfn_state_machine" "pipeline" {
@@ -437,6 +448,7 @@ resource "aws_sfn_state_machine" "pipeline" {
                 # first promotion is no longer aws_db_instance.main.
                 { Name = "DIP_BUILD_HOST_PARAM", Value = local.build_host_param },
                 { Name = "DIP_BUILD_ID_PARAM", Value = local.build_id_param },
+                { Name = "DIP_RETIRED_ID_PARAM", Value = local.retired_id_param },
                 { Name = "DIP_BUILD_INSTANCE_CLASS", Value = var.build_instance_class },
               ]
             }]
@@ -499,6 +511,7 @@ resource "aws_sfn_state_machine" "pipeline" {
               Command = ["promote", "@param:${local.build_host_param}", "--yes"]
               Environment = [
                 { Name = "DIP_API_HEALTH", Value = "https://${aws_cloudfront_distribution.web.domain_name}/api/health" },
+                { Name = "DIP_RETIRED_ID_PARAM", Value = local.retired_id_param },
               ]
             }]
           }

@@ -41,8 +41,86 @@ if [ -z "${DIP_SOURCE_INSTANCE:-}" ]; then
 fi
 SOURCE_ID="$DIP_SOURCE_INSTANCE"
 OUT_PARAM="${DIP_BUILD_HOST_PARAM:-/${PROJECT}/db/build-host}"
+RETIRED_PARAM="${DIP_RETIRED_ID_PARAM:-/${PROJECT}/db/retired-instance-id}"
 CLASS="${DIP_BUILD_INSTANCE_CLASS:-db.t4g.micro}"
 BUILD_ID="${DIP_BUILD_INSTANCE_ID:-${PROJECT}-pg-build-$(date -u +%Y%m%d%H%M)}"
+
+# --- retire last run's instance ---------------------------------------
+# promote-instance.sh leaves the instance it replaced running, because
+# that instance is the rollback target. Deleting it is this run's job:
+# by now a month has passed and a promotion has been serving traffic the
+# whole time, so the rollback window has closed on its own.
+#
+# Done FIRST, before the snapshot, so a run never pays for three
+# instances at once -- and done without waiting, because a delete takes
+# ~5 minutes and blocks nothing that follows.
+#
+# Non-fatal throughout. The rebuild is the point of this run; retiring
+# is housekeeping. A refusal below means the parameter disagrees with
+# the tags or with the pointer, and the safe response to that is to
+# leave the instance alone and say so loudly, not to abandon the run.
+#
+# No final snapshot: the instance being deleted has been superseded by a
+# promotion that passed the pre-flight gate and then served real
+# traffic, and the database is a projection the repo can rebuild from
+# source anyway. Snapshot it by hand before a run if you want a copy.
+retire_previous() {
+  local id arn role serving
+  id=$(aws ssm get-parameter --name "$RETIRED_PARAM" \
+         --query 'Parameter.Value' --output text 2>/dev/null || echo "")
+  if [ -z "$id" ] || [ "$id" = "None" ] || [ "$id" = "none" ]; then
+    echo "    nothing recorded at ${RETIRED_PARAM}; nothing to retire"
+    return 0
+  fi
+
+  if ! arn=$(aws rds describe-db-instances --db-instance-identifier "$id" \
+               --query 'DBInstances[0].DBInstanceArn' --output text 2>/dev/null); then
+    echo "    ${id} is already gone"
+    aws ssm put-parameter --name "$RETIRED_PARAM" --value "none" \
+      --type String --overwrite >/dev/null 2>&1 || true
+    return 0
+  fi
+
+  # Guard 1: the tag, written by promote-instance.sh and by nothing
+  # else. A parameter is a weak thing to delete a database on.
+  role=$(aws rds list-tags-for-resource --resource-name "$arn" \
+           --query "TagList[?Key=='dip:role'].Value | [0]" --output text 2>/dev/null || echo "")
+  if [ "$role" != "retired" ]; then
+    echo "!! NOT retiring ${id}: tagged dip:role='${role}', expected 'retired'." >&2
+    echo "!! Left running. Delete it by hand if that is what you want." >&2
+    return 0
+  fi
+
+  # Guard 2: never the instance the API is pointed at, whatever the tags
+  # say. Guard 3: never this run's own source, which is about to be
+  # snapshotted. Both resolve to the serving pointer today, and both are
+  # written out because they are the two mistakes that would take the
+  # site down rather than merely cost money.
+  serving=$(aws ssm get-parameter --name "/${PROJECT}/db/serving-host" \
+              --query 'Parameter.Value' --output text 2>/dev/null || echo "")
+  case "$serving" in
+    "${id}."*)
+      echo "!! NOT retiring ${id}: it is the SERVING instance (${serving})." >&2
+      return 0 ;;
+  esac
+  if [ "$id" = "$SOURCE_ID" ]; then
+    echo "!! NOT retiring ${id}: it is this run's snapshot source." >&2
+    return 0
+  fi
+
+  echo "    deleting ${id} (not waiting; takes ~5 min)"
+  if aws rds delete-db-instance --db-instance-identifier "$id" \
+       --skip-final-snapshot --delete-automated-backups >/dev/null 2>&1; then
+    aws ssm put-parameter --name "$RETIRED_PARAM" --value "none" \
+      --type String --overwrite >/dev/null 2>&1 || true
+    echo "    ${id} deleting"
+  else
+    echo "!! could not delete ${id}; it keeps running and keeps billing." >&2
+  fi
+  return 0
+}
+echo ">>> retiring the instance the last run replaced"
+retire_previous
 
 echo ">>> provisioning ${BUILD_ID} (class ${CLASS}) from ${SOURCE_ID}"
 
