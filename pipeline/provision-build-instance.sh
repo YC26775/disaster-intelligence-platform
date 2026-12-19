@@ -66,6 +66,11 @@ aws rds create-db-snapshot --db-instance-identifier "$SOURCE_ID" \
 aws rds wait db-snapshot-available --db-snapshot-identifier "$SNAP"
 echo "    snapshot available"
 
+# No --backup-retention-period: restore-db-instance-from-db-snapshot
+# does not take one (it is a create/modify option, and passing it fails
+# the CLI before the call is even made). The restored instance inherits
+# the source's retention; cleanup passes --delete-automated-backups, so
+# nothing is left behind.
 echo ">>> restoring ${BUILD_ID}"
 aws rds restore-db-instance-from-db-snapshot \
   --db-instance-identifier "$BUILD_ID" \
@@ -75,7 +80,6 @@ aws rds restore-db-instance-from-db-snapshot \
   --db-parameter-group-name "$PARAM_GROUP" \
   --vpc-security-group-ids "$SG" \
   --publicly-accessible --no-multi-az --no-deletion-protection \
-  --backup-retention-period 0 \
   --tags "Key=dip:role,Value=build" "Key=dip:created,Value=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >/dev/null
 
 echo ">>> waiting for it to come up (usually 8-15 minutes)"
