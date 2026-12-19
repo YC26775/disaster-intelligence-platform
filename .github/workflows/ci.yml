@@ -32,7 +32,23 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements.txt
       - run: pip install -r backend/requirements.txt
-      - run: python -m pytest -q
+      # -m nodb, because backend/tests/test_api.py is an INTEGRATION
+      # suite by design -- its docstring says so, and it is right: the
+      # risk in this API is whether it reads the database correctly, and
+      # a mock would happily return whatever the wrong query asked for.
+      #
+      # A hosted runner cannot reach that database. The security group
+      # allows one address, and a Postgres service container would need
+      # the real dataset to satisfy assertions like
+      # "90 < county_coverage_pct < 100" -- which means running the hour
+      # -long rebuild on every pull request.
+      #
+      # So the pull-request gate runs the 5 that hold up without one,
+      # and the other 35 run after a deploy, against the deployed API,
+      # in deploy.yml. The deselected count is printed rather than
+      # hidden: a green tick here covers request validation and nothing
+      # about query correctness.
+      - run: python -m pytest -q -m nodb -rN --no-header
         working-directory: backend
 
   frontend:

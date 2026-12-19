@@ -6,16 +6,10 @@ whatever the wrong query asked for. Several tests below assert the exact
 traps documented in docs/api_design.md.
 """
 import pytest
-from fastapi.testclient import TestClient
 
-from app.main import app
-
-
-@pytest.fixture(scope="session")
-def client():
-    with TestClient(app) as c:
-        yield c
-
+# The client fixture lives in conftest.py: it is either this app in
+# process against a local Postgres, or an HTTP client against a deployed
+# API, and the tests below cannot tell the difference.
 
 # ---------------------------------------------------------------- basics
 def test_health(client):
@@ -42,6 +36,7 @@ def test_fips_zero_padding_is_applied_not_ignored(client):
     assert r.json()["county"]["fips"] == "06001"   # Alameda County, CA
 
 
+@pytest.mark.nodb
 def test_bad_fips_is_422_not_500(client):
     assert client.get("/counties/abc").status_code == 422
 
@@ -50,6 +45,7 @@ def test_unknown_state_rejected(client):
     assert client.get("/rankings", params={"state": "ZZ"}).status_code == 422
 
 
+@pytest.mark.nodb
 def test_unknown_metric_rejected(client):
     assert client.get("/rankings", params={"metric": "bogus"}).status_code == 422
 
@@ -195,6 +191,7 @@ def test_compare_accepts_up_to_five_sides(client):
     assert len(r.json()["sides"]) == 5
 
 
+@pytest.mark.nodb
 def test_compare_rejects_six_sides_and_duplicates(client):
     six = [("mode", "categories")] + [("sides", c) for c in
            ["Flood", "Tornado", "Hail", "Winter", "Heat", "Wind"]]
@@ -227,6 +224,7 @@ def test_events_sort_is_server_side_not_page_local(client):
     assert max(vals) > max((e["property_damage_usd"] or 0) for e in first["results"])
 
 
+@pytest.mark.nodb
 def test_events_rejects_unknown_sort_and_deep_offset(client):
     assert client.get("/events", params={"sort": "bogus"}).status_code == 422
     assert client.get("/events", params={"sort": "damage", "offset": 99999}).status_code == 422
@@ -297,6 +295,7 @@ def test_fema_rankings_reach_before_1996(client):
     assert all(r["first_year"] < 1996 for r in body["results"])
 
 
+@pytest.mark.nodb
 def test_fema_rankings_reject_unknown_metric(client):
     assert client.get("/rankings/fema", params={"metric": "nope"}).status_code == 422
 
