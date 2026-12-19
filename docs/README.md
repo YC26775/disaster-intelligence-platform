@@ -23,6 +23,8 @@ in three places.
   `data_integration_challenges.md` §10 for the finding behind it.
 - **An alarm fired, or the monthly run failed** → `runbook.md` §3 and §4. Start with §6 if
   you want the incident the thresholds were calibrated against.
+- **"Which AWS services does this use, and why?"** → `architecture.md` §"Every AWS service,
+  and why it is here". The design-vs-built differences are the section above it.
 - **Deciding whether to keep this running** → `cost.md` §5, which is about 2027-01-23.
 
 ## Conventions
