@@ -1,7 +1,7 @@
 # Disaster Intelligence Platform
 
 Forty years of US disaster data — NOAA storm events, FEMA declarations and Census
-population — reconciled onto one county key and served from AWS for about $18 a month.
+population — reconciled onto one county key and served from AWS.
 
 **[dkzfe4qh7ix68.cloudfront.net](https://dkzfe4qh7ix68.cloudfront.net)** ·
 [![CI](https://github.com/YC26775/disaster-intelligence-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/YC26775/disaster-intelligence-platform/actions/workflows/ci.yml)
@@ -77,8 +77,10 @@ of extra machine time for zero downtime and a free rollback point.
 [`db/rebuild.sh`](db/rebuild.sh) unmodified, which is why the assertions keep their meaning
 after deployment. The cloud version is a deployment change, not a reimplementation.
 
-Cost is measured rather than estimated — rates divided out of a real bill, with the
-quantity AWS actually charged for. [`docs/cost.md`](docs/cost.md)
+Cost is measured rather than estimated. Every rate is divided out of a real bill against
+the quantity AWS actually charged for, which is how the steady state is known to be
+$18.27/month and 96% of that known to be one database instance and its public IPv4
+address. [`docs/cost.md`](docs/cost.md)
 
 ## Repository layout
 

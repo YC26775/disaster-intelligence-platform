@@ -262,6 +262,29 @@ nothing" in [cost.md](cost.md) covers the three that save the most money.
 | **AWS Budgets** | two: `dip-gross-monthly` and `dip-net-payable` | gross catches a runaway before credits hide it; net catches what will actually be charged. One without the other is blind in one eye. |
 | **VPC** | the default VPC's subnets, three security groups, no NAT Gateway, no interface endpoints | the API Lambda sits in subnets with no default route because it only ever needs RDS. A NAT Gateway would be ~$32/month — nearly triple the entire bill — for egress nothing needs. |
 
+### The network, rule by rule
+
+Three security groups, five rules. Everything unlisted is denied, and security groups have
+no deny rules to write — an unmatched packet simply never arrives.
+
+| group | dir | port | source / destination | why |
+| :-- | :-- | :-- | :-- | :-- |
+| `dip-db` | in | 5432 | one operator `/32` | A single address, for psql and the verify suites. Set through `var.db_allowed_cidr` and never written into the repo. A home ISP address is dynamic, so when it changes psql *hangs* rather than refusing: the packet is dropped, not rejected. |
+| `dip-db` | in | 5432 | `sg-dip-lambda` | The read API. Referencing a group rather than a CIDR is what lets the function have no fixed address and still be the only other thing that can connect. |
+| `dip-db` | in | 5432 | `sg-dip-pipeline` | The rebuild task. It needs the serving instance to snapshot it and the build instance to load it, and both carry this group. |
+| `dip-db` | out | — | *none* | No egress rule at all. Terraform grants none by default, unlike the console, and a database that initiates nothing outbound needs none. |
+| `dip-lambda` | out | 5432 | `sg-dip-db` | The function's only destination. Narrowing egress to one group is what makes "no NAT needed" structural rather than incidental. |
+| `dip-pipeline` | out | all | `0.0.0.0/0` | The rebuild task pulls its image, reads S3 and calls the RDS and SSM APIs, so unlike the function it genuinely needs the internet. It runs in a public subnet under a task-scoped role, for about 80 minutes a month. |
+
+The asymmetry is the point. The API function is locked to a single destination port on a
+single group, which is what lets the VPC have no NAT Gateway at all. The pipeline task is
+the one component that needs general egress, and it is also the one component that exists
+for roughly 0.2% of the month.
+
+> The operator rule is the only internet-facing path into the database and the only one a
+> person uses. It can be removed entirely whenever nobody is loading data by hand; the
+> pipeline and the API both reach the database by security-group reference, not by address.
+
 ## Inside the database — the three schemas
 
 "Raw" names two different things, and the collision causes real confusion, so be explicit
