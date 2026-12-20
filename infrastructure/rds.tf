@@ -179,11 +179,12 @@ resource "aws_db_instance" "main" {
 # against the live parameter.
 #
 # Not a Route 53 CNAME, which is the more usual alias for this. The DSN
-# in backend/app/config.py sets no sslmode, so libpq uses "prefer":
-# encrypted, hostname unverified. An alias works fine today, but it
-# would foreclose moving to verify-full later -- the RDS certificate
-# covers *.car4kckg0cga.us-east-1.rds.amazonaws.com and would not cover
-# the alias. Keeping real endpoints leaves that door open.
+# in backend/app/config.py sets sslmode explicitly, and db_sslmode
+# defaults to "prefer": encrypted, hostname unverified. An alias works
+# fine today, but it would foreclose moving to verify-full later: the
+# RDS certificate covers *.<resource-id>.us-east-1.rds.amazonaws.com
+# and would not cover the alias. Keeping real endpoints leaves that
+# door open.
 resource "aws_ssm_parameter" "db_host" {
   name        = "/${var.project}/db/serving-host"
   description = "Endpoint of the instance currently serving the API. Written by the pipeline on promotion."

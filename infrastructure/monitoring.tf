@@ -22,7 +22,7 @@ locals {
   # The serving instance is replaced every month, so its identifier is
   # not a constant anywhere in this config -- it is whatever the SSM
   # pointer currently names. Derive it from the hostname:
-  #   dip-pg-build-202612190459.car4kckg0cga.us-east-1.rds.amazonaws.com
+  #   dip-pg-build-<timestamp>.<resource-id>.us-east-1.rds.amazonaws.com
   # The pipeline repoints these alarms itself at promotion time (see
   # pipeline/promote-instance.sh), which is why every RDS alarm below
   # ignores changes to its dimensions -- otherwise terraform and the

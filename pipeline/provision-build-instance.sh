@@ -35,7 +35,7 @@ if [ -z "${DIP_SOURCE_INSTANCE:-}" ]; then
   [ -n "$SERVING" ] && [ "$SERVING" != "None" ] || {
     echo "No serving host at /${PROJECT}/db/serving-host, and no DIP_SOURCE_INSTANCE." >&2
     exit 1; }
-  # dip-pg.car4kckg0cga.us-east-1.rds.amazonaws.com -> dip-pg
+  # dip-pg.<resource-id>.us-east-1.rds.amazonaws.com -> dip-pg
   DIP_SOURCE_INSTANCE="${SERVING%%.*}"
   echo ">>> source follows the serving pointer: ${DIP_SOURCE_INSTANCE}"
 fi
