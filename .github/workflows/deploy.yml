@@ -130,6 +130,21 @@ jobs:
             --image-uri '${{ steps.build.outputs.image }}' >/dev/null
           aws lambda wait function-updated --function-name dip-api
 
+      # CloudFront holds API responses for a day (web.tf), so without this
+      # visitors keep getting the old code's answers until they expire.
+      # It also has to FINISH before the test suite below, which goes
+      # through CloudFront: run against a warm cache, it would be testing
+      # the previous deploy and passing. Quoted so the shell does not
+      # glob /api/*.
+      - name: invalidate the API cache
+        run: |
+          id=$(aws cloudfront create-invalidation \
+            --distribution-id "${{ vars.CF_DISTRIBUTION_ID }}" \
+            --paths '/api/*' --query 'Invalidation.Id' --output text)
+          echo "invalidation $id"
+          aws cloudfront wait invalidation-completed \
+            --distribution-id "${{ vars.CF_DISTRIBUTION_ID }}" --id "$id"
+
       # A deploy that half-works is worse than one that fails, because
       # nothing downstream notices. This is the part that notices.
       - name: smoke test

@@ -111,6 +111,24 @@ aws lambda update-function-configuration --function-name "$FN" \
 aws lambda wait function-updated --function-name "$FN"
 trap - ERR
 
+# Clear CloudFront's copies of API responses. They are cached for a day
+# (infrastructure/web.tf), so without this the site would go on showing
+# the previous build's numbers until each one expired. Non-fatal: the
+# promotion has already happened, and the worst case is a day of stale
+# answers, which the TTL exists to bound.
+if [ -n "${DIP_CF_DISTRIBUTION_ID:-}" ]; then
+  echo ">>> clearing the API cache"
+  if inv=$(aws cloudfront create-invalidation --distribution-id "$DIP_CF_DISTRIBUTION_ID" \
+             --paths '/api/*' --query 'Invalidation.Id' --output text 2>&1); then
+    echo "    invalidation ${inv}"
+  else
+    echo "!! could not invalidate /api/*: ${inv}" >&2
+    echo "!! cached answers stay up to a day old. Invalidate by hand." >&2
+  fi
+else
+  echo ">>> DIP_CF_DISTRIBUTION_ID not set; NOT clearing the API cache (cached answers stay up to a day old)"
+fi
+
 # Optional self-check. An automated promotion that half-works is worse
 # than one that fails outright, because nothing downstream notices.
 if [ -n "${DIP_API_HEALTH:-}" ]; then

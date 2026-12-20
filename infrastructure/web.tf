@@ -106,11 +106,22 @@ resource "aws_cloudfront_function" "api_strip_prefix" {
 # Query strings MUST be in the cache key. Every endpoint is driven by
 # them, so omitting them would serve /rankings?metric=damage in answer to
 # ?metric=deaths.
+#
+# One day, set HERE and not as a Cache-Control header from the API. The
+# API sends none, so CloudFront applies default_ttl and browsers cache
+# nothing -- which matters because a CloudFront copy can be invalidated
+# and a copy in a visitor's browser cannot.
+#
+# Freshness does not come from the TTL. /api/* is invalidated whenever
+# what the API returns can change: after every API deploy (deploy.yml)
+# and after every data promotion (promote-instance.sh, swap.sh). The TTL
+# is only the bound on how stale things get if one of those is missed.
+# The data changes monthly, so a day costs almost nothing in misses.
 resource "aws_cloudfront_cache_policy" "api" {
   name        = "dip-api-cache"
   min_ttl     = 0
-  default_ttl = 300
-  max_ttl     = 3600
+  default_ttl = 86400
+  max_ttl     = 86400
 
   parameters_in_cache_key_and_forwarded_to_origin {
     enable_accept_encoding_gzip   = true

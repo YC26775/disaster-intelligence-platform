@@ -258,6 +258,15 @@ data "aws_iam_policy_document" "pipeline_task" {
       aws_cloudwatch_metric_alarm.db_queue.arn,
     ]
   }
+
+  # Promotion changes every answer the API gives, and CloudFront holds
+  # those answers for a day, so the stage that promotes clears /api/*.
+  # Scoped to the one distribution. Invalidation is the only CloudFront
+  # write here: it can make the site slower for a minute, never wrong.
+  statement {
+    actions   = ["cloudfront:CreateInvalidation"]
+    resources = [aws_cloudfront_distribution.web.arn]
+  }
 }
 
 resource "aws_iam_role_policy" "pipeline_task" {
@@ -322,6 +331,9 @@ resource "aws_ecs_task_definition" "rebuild" {
       { name = "PGSSLROOTCERT", value = "/opt/rds-ca.pem" },
       { name = "DIP_LAKE_BUCKET", value = aws_s3_bucket.lake.id },
       { name = "DATA_DIR", value = "/tmp/datasets" },
+      # Both promotion paths clear the API cache with this: promote-instance.sh
+      # (the monthly run) and swap.sh (a single-instance rebuild).
+      { name = "DIP_CF_DISTRIBUTION_ID", value = aws_cloudfront_distribution.web.id },
     ]
 
     # Resolved by the ECS agent from Secrets Manager at start. The value
