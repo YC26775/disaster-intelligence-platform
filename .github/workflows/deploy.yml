@@ -92,8 +92,16 @@ jobs:
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE }}
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE }}
           aws-region: us-east-1
+      # Mask the account id in everything printed after this point. Secret
+      # values are masked by GitHub automatically, which covers the role ARN
+      # above, but terraform's own output prints bucket names and ARNs it
+      # built itself (dip-lake-<id>, arn:aws:states:...:<id>:...), and those
+      # are not secrets. Masking the bare id covers all of them at once.
+      # This repo is public: every line below is world-readable.
+      - name: Mask the AWS account id
+        run: echo "::add-mask::$(aws sts get-caller-identity --query Account --output text)"
 
       - uses: aws-actions/amazon-ecr-login@v2
         id: ecr
@@ -182,8 +190,16 @@ jobs:
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE }}
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE }}
           aws-region: us-east-1
+      # Mask the account id in everything printed after this point. Secret
+      # values are masked by GitHub automatically, which covers the role ARN
+      # above, but terraform's own output prints bucket names and ARNs it
+      # built itself (dip-lake-<id>, arn:aws:states:...:<id>:...), and those
+      # are not secrets. Masking the bare id covers all of them at once.
+      # This repo is public: every line below is world-readable.
+      - name: Mask the AWS account id
+        run: echo "::add-mask::$(aws sts get-caller-identity --query Account --output text)"
 
       # Cache headers are the whole point, and the order matters.
       # Vite content-hashes asset filenames, so their contents can never
@@ -197,10 +213,10 @@ jobs:
       # still needs the old chunks.
       - name: publish
         run: |
-          aws s3 sync frontend/dist/assets "s3://${{ vars.WEB_BUCKET }}/assets" \
+          aws s3 sync frontend/dist/assets "s3://${{ secrets.WEB_BUCKET }}/assets" \
             --cache-control "public, max-age=31536000, immutable" \
             --exclude ".DS_Store" --no-progress
-          aws s3 cp frontend/dist/index.html "s3://${{ vars.WEB_BUCKET }}/index.html" \
+          aws s3 cp frontend/dist/index.html "s3://${{ secrets.WEB_BUCKET }}/index.html" \
             --cache-control "no-cache, must-revalidate" \
             --content-type "text/html; charset=utf-8" --no-progress
 
@@ -224,8 +240,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE }}
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE }}
           aws-region: us-east-1
+      # Mask the account id in everything printed after this point. Secret
+      # values are masked by GitHub automatically, which covers the role ARN
+      # above, but terraform's own output prints bucket names and ARNs it
+      # built itself (dip-lake-<id>, arn:aws:states:...:<id>:...), and those
+      # are not secrets. Masking the bare id covers all of them at once.
+      # This repo is public: every line below is world-readable.
+      - name: Mask the AWS account id
+        run: echo "::add-mask::$(aws sts get-caller-identity --query Account --output text)"
       - uses: aws-actions/amazon-ecr-login@v2
         id: ecr
 

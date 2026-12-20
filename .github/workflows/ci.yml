@@ -98,8 +98,16 @@ jobs:
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars.AWS_PLAN_ROLE }}
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE }}
           aws-region: us-east-1
+      # Mask the account id in everything printed after this point. Secret
+      # values are masked by GitHub automatically, which covers the role ARN
+      # above, but terraform's own output prints bucket names and ARNs it
+      # built itself (dip-lake-<id>, arn:aws:states:...:<id>:...), and those
+      # are not secrets. Masking the bare id covers all of them at once.
+      # This repo is public: every line below is world-readable.
+      - name: Mask the AWS account id
+        run: echo "::add-mask::$(aws sts get-caller-identity --query Account --output text)"
 
       - uses: hashicorp/setup-terraform@v3
         with:
@@ -115,7 +123,7 @@ jobs:
         working-directory: infrastructure
         run: |
           terraform init -input=false \
-            -backend-config="bucket=${{ vars.TFSTATE_BUCKET }}" \
+            -backend-config="bucket=${{ secrets.TFSTATE_BUCKET }}" \
             -backend-config="key=root/terraform.tfstate" \
             -backend-config="region=us-east-1" \
             -backend-config="encrypt=true" \
