@@ -4,7 +4,7 @@ Measured against the deployed account, not estimated from a pricing page. Every 
 below is **divided out of the actual bill** — a published list price can be wrong for an
 account, and this one has credits, a non-legacy free tier, and a region-specific rate card.
 
-Figures are AWS account `000000000000`, `us-east-1`, as of 2026-12-20.
+Figures are one AWS account in `us-east-1`, as of 2026-12-20.
 
 ---
 

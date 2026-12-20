@@ -164,7 +164,7 @@ flowchart TD
 
 ## What is deployed
 
-**All of it.** The AWS envelope described above is running in account `000000000000`,
+**All of it.** The AWS envelope described above is running in a single AWS account,
 `us-east-1`, managed by Terraform, since December 2026. The first full unattended run
 (`fullchain-20261218-225433`) took 1h20m and promoted 394,984 county-year summary rows with
 the site serving 200s throughout.

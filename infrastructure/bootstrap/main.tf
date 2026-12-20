@@ -9,6 +9,23 @@
 #   terraform init && terraform apply
 #
 # Run once per AWS account, then never again.
+#
+# This stack's own state stays LOCAL and is gitignored, so a fresh clone
+# does not have it. That is deliberate -- it is 28 copies of the account
+# id and nothing a reader needs. If the local file is lost, the bucket
+# still exists and Terraform just does not know it yet; adopt it back
+# with four imports rather than re-applying:
+#
+#   terraform init
+#   terraform import aws_s3_bucket.state dip-tfstate-<account-id>
+#   terraform import aws_s3_bucket_versioning.state dip-tfstate-<account-id>
+#   terraform import aws_s3_bucket_public_access_block.state dip-tfstate-<account-id>
+#   terraform import aws_s3_bucket_server_side_encryption_configuration.state dip-tfstate-<account-id>
+#   terraform import aws_s3_bucket_lifecycle_configuration.state dip-tfstate-<account-id>
+#
+# Cleaner still, once the bucket exists: give this stack an S3 backend
+# pointing at the bucket it created and `terraform init -migrate-state`,
+# after which there is no local state file to lose at all.
 # =====================================================================
 
 data "aws_caller_identity" "current" {}
@@ -16,8 +33,13 @@ data "aws_caller_identity" "current" {}
 locals {
   # S3 bucket names are globally unique across ALL AWS accounts, so a
   # plain "dip-tfstate" would collide with any other person who tried the
-  # same obvious name. The account id makes it unique without leaking
-  # anything -- an account id is not a secret.
+  # same obvious name. The account id makes it unique and is derived
+  # here rather than written down, so the repo never carries the literal.
+  #
+  # An account id is not a credential, but it is an identifier worth not
+  # broadcasting: it is an input to cross-account role enumeration and to
+  # social engineering against support. The public docs in this repo say
+  # "the account" instead of naming it.
   state_bucket = "dip-tfstate-${data.aws_caller_identity.current.account_id}"
 }
 

@@ -57,11 +57,12 @@ backend.hcl
 crash.log
 crash.*.log
 # Root-stack state lives in S3. The BOOTSTRAP stack's state is local and
-# IS committed on purpose -- it holds only a bucket name and an account
-# id, and without it the state bucket has no owner in Terraform.
+# is NOT committed: it is 28 copies of the account id and the state
+# bucket's name, and no reader of this repo needs either. Keep the local
+# file -- see infrastructure/bootstrap/main.tf for how to rebuild it if
+# it is ever lost.
 terraform.tfstate
 terraform.tfstate.*
-!infrastructure/bootstrap/terraform.tfstate
 
 # Saved Terraform plans and build artifacts. A plan file embeds resource
 # attributes from state, so it never belongs in the repo.
