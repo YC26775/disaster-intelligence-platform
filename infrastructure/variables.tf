@@ -55,6 +55,15 @@ variable "db_allowed_cidr" {
     condition     = can(cidrnetmask(var.db_allowed_cidr))
     error_message = "db_allowed_cidr must be valid CIDR notation, e.g. 203.0.113.4/32."
   }
+
+  # A single host only. The failure this guards against is the hurried one:
+  # the home address changes, psql hangs, and the quick fix is 0.0.0.0/0,
+  # which puts the database login in front of the whole internet. If more
+  # than one address genuinely needs access, add a rule, not a wider block.
+  validation {
+    condition     = can(cidrnetmask(var.db_allowed_cidr)) && endswith(var.db_allowed_cidr, "/32")
+    error_message = "db_allowed_cidr must be a single address (/32). Use `curl https://checkip.amazonaws.com` for the current one."
+  }
 }
 
 variable "db_instance_class" {

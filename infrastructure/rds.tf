@@ -8,18 +8,29 @@
 # no final snapshot, single-AZ. Losing this instance costs a rebuild, not
 # data.
 #
-# NETWORKING — the deliberate deviation from best practice.
-# The textbook layout is private subnets + Lambda in the VPC + VPC
-# endpoints. That requires a NAT Gateway at ~$32/mo, which is MORE THAN
-# TWICE the cost of the database it would be protecting, on a project
-# with a $20/mo ceiling. So: public endpoint, locked to one source IP,
-# SSL forced at the server. In production this would be private subnets
-# and the API would reach it from inside the VPC.
+# NETWORKING — private in practice, public for one person.
+# Everything automated already reaches this instance from inside the VPC,
+# by security-group reference: the read API Lambda (api.tf) and the
+# rebuild task (pipeline.tf). Neither needs a NAT Gateway -- the Lambda
+# talks only to RDS, and the task runs in a public subnet for its own
+# egress.
+#
+# publicly_accessible stays true for exactly one consumer: psql and the
+# verify suites from the operator's laptop, allowed by a single /32
+# (var.db_allowed_cidr, validated to be nothing wider). Every other
+# source is dropped at the security group, and SSL is forced at the
+# server. The cost is $3.65/mo for the address; see docs/cost.md §6.
+#
+# Going fully private means flipping this flag AND the
+# --publicly-accessible in pipeline/provision-build-instance.sh and
+# pipeline/promote-instance.sh, since the pipeline creates the serving
+# instance each month. Hands-on queries would then go through SSM or a
+# bastion, including during the rollback in docs/runbook.md §5.
 # =====================================================================
 
 # The default VPC. Using it rather than building one is the same call as
 # above: a hand-rolled VPC here would add NAT/IGW/route-table surface for
-# no gain, because the only thing in it is this database.
+# no gain. Nothing in it needs more than security groups to stay apart.
 data "aws_vpc" "default" {
   default = true
 }
